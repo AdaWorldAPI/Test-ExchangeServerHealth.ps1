@@ -20,6 +20,19 @@ Get-ChildItem -Path <Ordner des Repos> -Recurse -Include *.ps1,*.psm1 | Unblock-
 
 Das Skript [`Install-ExDiag.ps1`](../Install-ExDiag.ps1) im Hauptordner erledigt Herunterladen, Entsperren und Laden in einem Schritt. Ein `git clone` setzt keine Markierung. `ExDiag.psm1` entsperrt `OabDiag.psm1` und `ExHealth.psm1` vor dem Nachladen selbst, und `HealthChecker.ps1` nach bestandener Signaturprüfung. Unter `AllSigned` laden die Module nicht.
 
+## Konfiguration (`ExDiag.config.psd1`)
+
+Die Datei [`ExDiag.config.psd1`](ExDiag.config.psd1) liegt neben den Modulen und enthält die Daten, die sich je Umgebung ändern können. Die Module lesen sie beim ersten Zugriff; fehlt die Datei oder ein Schlüssel, gilt der Standardwert aus dem Modul. Nach einer Änderung das Modul mit `Import-Module … -Force` neu laden.
+
+| Abschnitt | Inhalt |
+|---|---|
+| `ExDiag` | `CertWarnDays`, Liste der Endpunkte (Protokoll und Cmdlet), Protokolle mit OAuth-Erwartung, HealthChecker-Adresse und Signaturmuster |
+| `ExHealth` | Schwellen für Warteschlangen und Kopien, standardmäßig inaktive Komponenten, zulässige Kopie- und Indexzustände, Textlänge beim HealthChecker-Import |
+| `OabDiag` | Auswertungszeitraum, zulässiges Alter der OAB-Dateien, Event-Definitionen (Rolle, Log, IDs, Provider, Thema) |
+| `Texts` | ersetzt je Befund-Id die Texte `Troubleshooting`, `Fix`, `Logs`; ausgeliefert leer |
+
+Parameter beim Aufruf haben Vorrang vor der Datei. Die Bedingungen der Regeln (wann ein Befund „Bestätigt" ist) und die Standardtexte stehen weiter im Modul.
+
 ## ExDiag – Inventar und Konsistenz
 
 ```powershell
@@ -194,7 +207,7 @@ Die Arbitration-Konten sind deaktiviert. Ein Test über `WindowsIdentity(UPN)` (
 
 ## Fixes: Sicherung und Rückfrage
 
-Jede Fix-Funktion schreibt vor der Änderung `…_before.json` und danach `…_after.json` nach `<OutputPath>\Backup\<Zeitstempel>_<Aktion>\` (Inhalt: SDDL, Mitgliederliste bzw. OAB-Konfiguration, Ausführender, Zeit). Dazwischen steht die PowerShell-Rückfrage (`ConfirmImpact = High`). `-WhatIf` zeigt die Änderung ohne Ausführung. Ist der Sollzustand schon erreicht, endet die Funktion ohne Änderung.
+Jede Fix-Funktion, auch `Restore-OabDiagAcl`, schreibt vor der Änderung `…_before.json` und danach `…_after.json` nach `<OutputPath>\Backup\<Zeitstempel>_<Aktion>\` (Inhalt: SDDL, Mitgliederliste bzw. OAB-Konfiguration, Ausführender, Zeit). Dazwischen steht die PowerShell-Rückfrage (`ConfirmImpact = High`). `-WhatIf` zeigt die Änderung ohne Ausführung und schreibt dabei auch keinen Snapshot. Ist der Sollzustand schon erreicht, endet die Funktion ohne Änderung.
 
 ```powershell
 Enable-OabDiagInheritance -DistinguishedName '<UserDn>' -WhatIf

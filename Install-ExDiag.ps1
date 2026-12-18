@@ -28,13 +28,13 @@ function Install-ExDiag {
         # the function stays in the session; call it again with parameters
         Install-ExDiag -Path C:\Scripts\ExDiag -Force
     #>
-    [CmdletBinding()]
+    [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'Medium')]
     param(
         # target folder for the repository content
         [string]$Path = (Join-Path $env:USERPROFILE 'ExDiag'),
         # branch, tag or commit to download
         [string]$Ref = 'master',
-        # overwrite files in an existing target folder
+        # overwrite files in an existing target folder; the folder is copied to <Path>.backup-<timestamp> first
         [switch]$Force,
         # download and unblock only
         [switch]$NoImport
@@ -47,6 +47,20 @@ function Install-ExDiag {
 
     if ((Test-Path $Path) -and @(Get-ChildItem -Path $Path -Force).Count -gt 0 -and -not $Force) {
         throw ("Zielordner '{0}' ist nicht leer. Mit -Force werden vorhandene Dateien ueberschrieben." -f $Path)
+    }
+
+    $backup = ''
+    $hasContent = ((Test-Path $Path) -and @(Get-ChildItem -Path $Path -Force).Count -gt 0)
+    if ($hasContent) { $backup = '{0}.backup-{1}' -f $Path.TrimEnd('\'), (Get-Date -Format 'yyyyMMdd-HHmmss') }
+
+    $action = 'Repository {0}/{1} ({2}) herunterladen, ablegen, entsperren' -f $owner, $repo, $Ref
+    if ($backup)        { $action += ('; vorhandenen Inhalt vorher sichern nach {0}' -f $backup) }
+    if (-not $NoImport) { $action += '; Module laden' }
+    if (-not $PSCmdlet.ShouldProcess($Path, $action)) { return }
+
+    if ($backup) {
+        Copy-Item -Path $Path -Destination $backup -Recurse -Force
+        Write-Host ('Vorheriger Stand gesichert: {0}' -f $backup)
     }
 
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -87,6 +101,7 @@ function Install-ExDiag {
 
     [pscustomobject]@{
         Path    = $Path
+        Backup  = $backup
         Ref     = $Ref
         Modules = ($loaded -join ', ')
         Script  = (Join-Path $Path 'Test-ExchangeServerHealth.ps1')

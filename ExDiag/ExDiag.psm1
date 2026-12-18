@@ -17,8 +17,45 @@
 
 Set-StrictMode -Version 2.0
 
-$script:HealthCheckerUri = 'https://github.com/microsoft/CSS-Exchange/releases/latest/download/HealthChecker.ps1'
 $script:Session = $null
+
+$script:Config = $null
+
+function Get-ExDiagConfig {
+    # Built-in defaults, overridden by the section 'ExDiag' and by 'Texts' of ExDiag.config.psd1 next to the module.
+    if ($null -ne $script:Config) { return $script:Config }
+    $cfg = @{
+        CertWarnDays = 60
+        Endpoints = $null
+        OAuthProtocols = @('MAPI', 'EWS', 'OAB', 'Autodiscover')
+        HealthCheckerUri = 'https://github.com/microsoft/CSS-Exchange/releases/latest/download/HealthChecker.ps1'
+        HealthCheckerSigner = 'O=Microsoft Corporation'
+        Texts = @{}
+    }
+    $file = Join-Path $PSScriptRoot 'ExDiag.config.psd1'
+    if (Test-Path $file) {
+        try {
+            $data = Import-PowerShellDataFile -Path $file -ErrorAction Stop
+            if ($data.ContainsKey('ExDiag') -and $data['ExDiag']) {
+                foreach ($k in @($data['ExDiag'].Keys)) { $cfg[$k] = $data['ExDiag'][$k] }
+            }
+            if ($data.ContainsKey('Texts') -and $data['Texts']) { $cfg.Texts = $data['Texts'] }
+        }
+        catch { Write-Warning ('ExDiag.config.psd1 nicht lesbar, Standardwerte gelten: ' + $_.Exception.Message) }
+    }
+    $script:Config = $cfg
+    return $cfg
+}
+
+function Set-ExDiagTextOverride {
+    # Replaces Troubleshooting / Fix / Logs of one finding row with the texts configured for its Id.
+    param($Row, $Texts)
+    if ($null -eq $Texts -or -not $Texts.ContainsKey($Row.Id)) { return }
+    $t = $Texts[$Row.Id]
+    foreach ($k in 'Troubleshooting', 'Fix', 'Logs') {
+        if ($t.ContainsKey($k)) { $Row.$k = [string]$t[$k] }
+    }
+}
 
 #region ---------- helpers ----------
 
@@ -104,6 +141,8 @@ function New-ExDiagFinding {
 
 function Save-ExDiagSnapshot {
     param([string]$BackupPath, [string]$Action, [ValidateSet('before', 'after')][string]$Stage, $Data)
+    # Under -WhatIf nothing is written; the caller stops at its own ShouldProcess.
+    if ($WhatIfPreference) { Write-ExDiagLog ('WhatIf: Snapshot ({0}) nicht geschrieben' -f $Stage); return $null }
     # A failed snapshot must stop the calling fix: every step is terminating.
     if (-not (Test-Path $BackupPath)) { New-Item -ItemType Directory -Path $BackupPath -Force -ErrorAction Stop | Out-Null }
     $file = Join-Path $BackupPath ('{0}_{1}.json' -f $Action, $Stage)
@@ -207,6 +246,9 @@ function Get-ExDiagEndpoint {
         @{ P = 'Autodiscover'; C = 'Get-AutodiscoverVirtualDirectory' }
         @{ P = 'PowerShell';   C = 'Get-PowerShellVirtualDirectory' }
     )
+    # ExDiag.config.psd1 (ExDiag.Endpoints) replaces the list above
+    $configured = (Get-ExDiagConfig).Endpoints
+    if ($configured) { $defs = @($configured) }
     $rows   = New-Object System.Collections.Generic.List[object]
     $errors = New-Object System.Collections.Generic.List[string]
     $splat  = @{ ErrorAction = 'Stop' }
@@ -525,7 +567,7 @@ function Get-ExDiagFinding {
         Status: Bestätigt | Verdacht | Info | Ungeprüft | Ausgeschlossen
     #>
     [CmdletBinding()]
-    param([Parameter(Mandatory)][hashtable]$Inventory, [int]$CertWarnDays = 60)
+    param([Parameter(Mandatory)][hashtable]$Inventory, [int]$CertWarnDays = (Get-ExDiagConfig).CertWarnDays)
     $inv = $Inventory
     $f = New-Object System.Collections.Generic.List[object]
 
@@ -577,7 +619,7 @@ function Get-ExDiagFinding {
     $noOauth = New-Object System.Collections.Generic.List[string]
     if ($inv.Auth.OAuth2ClientProfileEnabled) {
         foreach ($r in $inv.Endpoints) {
-            if ($r.Protocol -notin 'MAPI', 'EWS', 'OAB', 'Autodiscover') { continue }
+            if (@((Get-ExDiagConfig).OAuthProtocols) -notcontains $r.Protocol) { continue }
             if (($r.InternalAuth + ',' + $r.IISAuth) -notmatch 'OAuth') { $noOauth.Add(('{0}/{1}' -f $r.Server, $r.Protocol)) }
         }
     }
@@ -739,6 +781,8 @@ function Get-ExDiagFinding {
 
     $order = @{ 'Bestätigt' = 0; 'Verdacht' = 1; 'Ungeprüft' = 2; 'Info' = 3; 'Ausgeschlossen' = 4 }
     $sorted = New-Object System.Collections.Generic.List[object]
+    $texts = (Get-ExDiagConfig).Texts
+    foreach ($x in $f) { Set-ExDiagTextOverride -Row $x -Texts $texts }
     foreach ($level in 0..4) {
         foreach ($x in $f) { if ($order[$x.Status] -eq $level) { $sorted.Add($x) } }
     }
@@ -766,19 +810,20 @@ function Invoke-ExDiagHealthChecker {
     )
     if (-not (Test-Path $OutputPath)) { New-Item -ItemType Directory -Path $OutputPath -Force | Out-Null }
     if (-not (Test-Path $ScriptPath) -and $Download) {
-        if ($PSCmdlet.ShouldProcess($script:HealthCheckerUri, ('HealthChecker.ps1 herunterladen nach {0}' -f $ScriptPath))) {
+        $hcUri = (Get-ExDiagConfig).HealthCheckerUri
+        if ($PSCmdlet.ShouldProcess($hcUri, ('HealthChecker.ps1 herunterladen nach {0}' -f $ScriptPath))) {
             [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-            Invoke-WebRequest -Uri $script:HealthCheckerUri -OutFile $ScriptPath -UseBasicParsing
+            Invoke-WebRequest -Uri $hcUri -OutFile $ScriptPath -UseBasicParsing
         }
     }
     if (-not (Test-Path $ScriptPath)) { throw ('HealthChecker.ps1 nicht gefunden: {0}' -f $ScriptPath) }
     $sig = Get-AuthenticodeSignature -FilePath $ScriptPath
-    if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') {
+    if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch [regex]::Escape((Get-ExDiagConfig).HealthCheckerSigner)) {
         throw ('Signatur von HealthChecker.ps1 nicht gültig ({0}) - Ausführung abgebrochen.' -f $sig.Status)
     }
+    if (-not $PSCmdlet.ShouldProcess(($Server -join ', '), 'HealthChecker.ps1 entsperren und ausführen (nur lesend)')) { return }
     # signature is valid: remove the download mark so the execution policy does not prompt
     Unblock-File -Path $ScriptPath -ErrorAction SilentlyContinue
-    if (-not $PSCmdlet.ShouldProcess(($Server -join ', '), 'HealthChecker.ps1 ausführen (nur lesend)')) { return }
     Write-ExDiagLog ('HealthChecker gegen: {0}' -f ($Server -join ', '))
     & $ScriptPath -Server $Server -OutputFilePath $OutputPath -SkipVersionCheck
     & $ScriptPath -BuildHtmlServersReport -XMLDirectoryPath $OutputPath -HtmlReportFile 'HealthChecker-Report.html' -OutputFilePath $OutputPath -SkipVersionCheck
@@ -893,13 +938,13 @@ function Invoke-ExDiagnostics {
         [switch]$IncludeIisMetabase,
         [switch]$SkipServerSecurity,
         [switch]$IncludeOabDeepDive,
-        [int]$Hours = 48,
+        [int]$Hours = 0,
         [switch]$IncludeRuntimeHealth,
         [switch]$SkipMapiTest,
         [string]$HealthCheckerPath,
         # folder with existing HealthChecker-*.xml files to import without running HealthChecker
         [string]$HealthCheckerXmlPath,
-        [int]$CertWarnDays = 60
+        [int]$CertWarnDays = (Get-ExDiagConfig).CertWarnDays
     )
     if (-not (Test-Path $OutputPath)) { New-Item -ItemType Directory -Path $OutputPath -Force | Out-Null }
     $mode = Initialize-ExDiagSession -Method $SessionMethod -Server $Server
@@ -914,7 +959,9 @@ function Invoke-ExDiagnostics {
         try {
             Unblock-File -Path $oabModule -ErrorAction SilentlyContinue
             Import-Module $oabModule -ErrorAction Stop -DisableNameChecking
-            $oabMatrix = @(Invoke-OabDiagnostics -Hours $Hours -OutputPath (Join-Path $OutputPath 'OabDiag'))
+            $oabParams = @{ OutputPath = (Join-Path $OutputPath 'OabDiag') }
+            if ($Hours -gt 0) { $oabParams.Hours = $Hours }    # 0 = value from ExDiag.config.psd1
+            $oabMatrix = @(Invoke-OabDiagnostics @oabParams)
         } catch { $inv.Errors.Add('OAB-Eingrenzung: ' + $_.Exception.Message) }
     }
 

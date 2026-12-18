@@ -22,6 +22,42 @@ $script:SidPreW2k       = 'S-1-5-32-554'
 $script:SidAuthUsers    = 'S-1-5-11'
 $script:SidEveryone     = 'S-1-1-0'
 
+$script:Config = $null
+
+function Get-OabDiagConfig {
+    # Built-in defaults, overridden by the section 'OabDiag' and by 'Texts' of ExDiag.config.psd1 next to the module.
+    if ($null -ne $script:Config) { return $script:Config }
+    $cfg = @{
+        EventHours = 48
+        OabFileMaxAgeHours = 24
+        Events = $null
+        Texts = @{}
+    }
+    $file = Join-Path $PSScriptRoot 'ExDiag.config.psd1'
+    if (Test-Path $file) {
+        try {
+            $data = Import-PowerShellDataFile -Path $file -ErrorAction Stop
+            if ($data.ContainsKey('OabDiag') -and $data['OabDiag']) {
+                foreach ($k in @($data['OabDiag'].Keys)) { $cfg[$k] = $data['OabDiag'][$k] }
+            }
+            if ($data.ContainsKey('Texts') -and $data['Texts']) { $cfg.Texts = $data['Texts'] }
+        }
+        catch { Write-Warning ('ExDiag.config.psd1 nicht lesbar, Standardwerte gelten: ' + $_.Exception.Message) }
+    }
+    $script:Config = $cfg
+    return $cfg
+}
+
+function Set-OabDiagTextOverride {
+    # Replaces Troubleshooting / Fix / Logs of one finding row with the texts configured for its Id.
+    param($Row, $Texts)
+    if ($null -eq $Texts -or -not $Texts.ContainsKey($Row.Id)) { return }
+    $t = $Texts[$Row.Id]
+    foreach ($k in 'Troubleshooting', 'Fix', 'Logs') {
+        if ($t.ContainsKey($k)) { $Row.$k = [string]$t[$k] }
+    }
+}
+
 #region ---------- helpers ----------
 
 function Write-OabDiagLog {
@@ -56,6 +92,8 @@ function Save-OabDiagSnapshot {
         [Parameter(Mandatory)][ValidateSet('before', 'after')][string]$Stage,
         [Parameter(Mandatory)]$Data
     )
+    # Under -WhatIf nothing is written; the caller stops at its own ShouldProcess.
+    if ($WhatIfPreference) { Write-OabDiagLog ('WhatIf: Snapshot ({0}) nicht geschrieben' -f $Stage); return $null }
     # A failed snapshot must stop the calling fix: every step is terminating.
     if (-not (Test-Path $BackupPath)) { New-Item -ItemType Directory -Path $BackupPath -Force -ErrorAction Stop | Out-Null }
     $file = Join-Path $BackupPath ('{0}_{1}.json' -f $Action, $Stage)
@@ -205,6 +243,9 @@ function Get-OabDiagContext {
 
 function Get-OabDiagEventDefinition {
     # Role: Exchange = generating server, DC = domain controllers.
+    # ExDiag.config.psd1 (OabDiag.Events) replaces the list below.
+    $configured = (Get-OabDiagConfig).Events
+    if ($configured) { return @($configured) }
     return @(
         @{ Role = 'Exchange'; Log = 'Application'; Ids = 17001, 17002, 17004;    Provider = 'Mailbox Assistants'; Topic = 'OAB-Generierung' }
         @{ Role = 'Exchange'; Log = 'Application'; Ids = 2070, 2102, 2103, 2114; Provider = 'ADAccess';           Topic = 'Exchange AD-Topologie' }
@@ -227,7 +268,7 @@ function Get-OabDiagEvents {
     param(
         [Parameter(Mandatory)][string]$ExchangeServer,
         [string[]]$DomainController = @(),
-        [int]$Hours = 48,
+        [int]$Hours = (Get-OabDiagConfig).EventHours,
         [switch]$IncludeSecurityLog
     )
     $start = (Get-Date).AddHours(-$Hours)
@@ -579,7 +620,7 @@ function Get-OabDiagState {
         if ($env:COMPUTERNAME -ne $Context.ServerName) { $newest = Invoke-Command -ComputerName $Context.ServerName -ScriptBlock $sb -ErrorAction Stop }
         $s.FilesFresh = $false; $s.FilesDetail = 'keine *.lzx gefunden'
         if ($newest) {
-            $s.FilesFresh  = ($newest.LastWriteTime -gt (Get-Date).AddHours(-24))
+            $s.FilesFresh  = ($newest.LastWriteTime -gt (Get-Date).AddHours(-[int](Get-OabDiagConfig).OabFileMaxAgeHours))
             $s.FilesDetail = 'neueste Datei: {0:dd.MM.yyyy HH:mm}' -f $newest.LastWriteTime
         }
     } catch { $s.FilesFresh = $null; $s.Errors.Add('OAB-Dateien: ' + $_.Exception.Message) }
@@ -786,6 +827,8 @@ function Get-OabDiagMatrix {
             Troubleshooting = $rule.TS; Fix = $rule.Fix; Logs = $rule.Logs
         })
     }
+    $texts = (Get-OabDiagConfig).Texts
+    foreach ($row in $rows) { Set-OabDiagTextOverride -Row $row -Texts $texts }
     return @($rows | Sort-Object Sort, Id | Select-Object Id, Bereich, Hypothese, Status, Befund, AbhaengigVon, Troubleshooting, Fix, Logs)
 }
 
@@ -798,7 +841,7 @@ function Invoke-OabDiagnostics {
     #>
     [CmdletBinding()]
     param(
-        [int]$Hours = 48,
+        [int]$Hours = (Get-OabDiagConfig).EventHours,
         [string]$OutputPath = (Join-Path $env:TEMP 'OabDiag'),
         [string]$Sid,
         [switch]$IncludeSecurityLog,
@@ -894,17 +937,26 @@ function Restore-OabDiagAcl {
         Writes the DACL from a "before" snapshot back to the object (rollback for the two ACL fixes).
     #>
     [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
-    param([Parameter(Mandatory)][string]$BackupFile)
+    param(
+        [Parameter(Mandatory)][string]$BackupFile,
+        [string]$OutputPath = (Join-Path $env:TEMP 'OabDiag')
+    )
     Import-Module ActiveDirectory -ErrorAction Stop
     $snap = Get-Content -Path $BackupFile -Raw | ConvertFrom-Json
     $dn   = $snap.Data.DistinguishedName
     if (-not $dn -or -not $snap.Data.Sddl) { throw 'Snapshot enthält keine ACL.' }
+    # the state that is about to be replaced is saved as well, so that a restore can itself be undone
+    $bp     = New-OabDiagBackupPath -OutputPath $OutputPath -Action 'RestoreAcl'
+    $before = Get-OabDiagAclInfo -DistinguishedName $dn
+    Save-OabDiagSnapshot -BackupPath $bp -Action 'RestoreAcl' -Stage before -Data ($before | Select-Object DistinguishedName, Sddl, InheritanceEnabled, AdminCount) | Out-Null
     if (-not $PSCmdlet.ShouldProcess($dn, ('DACL aus Snapshot vom {0} zurückschreiben' -f $snap.Time))) { return }
     $path = 'AD:\' + $dn
     $acl  = Get-Acl -Path $path
     $acl.SetSecurityDescriptorSddlForm($snap.Data.Sddl, [System.Security.AccessControl.AccessControlSections]::Access)
     Set-Acl -Path $path -AclObject $acl
-    Write-OabDiagLog ('DACL zurückgeschrieben: {0}' -f $dn)
+    $after = Get-OabDiagAclInfo -DistinguishedName $dn
+    Save-OabDiagSnapshot -BackupPath $bp -Action 'RestoreAcl' -Stage after -Data ($after | Select-Object DistinguishedName, Sddl, InheritanceEnabled, AdminCount) | Out-Null
+    Write-OabDiagLog ('DACL zurückgeschrieben: {0}. Stand davor: {1}' -f $dn, (Join-Path $bp 'RestoreAcl_before.json'))
 }
 
 function Add-OabDiagWaagMember {
