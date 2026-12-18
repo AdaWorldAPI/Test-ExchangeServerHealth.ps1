@@ -2241,7 +2241,8 @@ else
 
 Write-Host $string16
 ### Begin report generation
-if ($ReportMode -or $SendEmail)
+#An explicitly given -ReportFile asks for the report as well
+if ($ReportMode -or $SendEmail -or $PSBoundParameters.ContainsKey('ReportFile'))
 {
     #Get report generation timestamp
     $reportime = Get-Date
