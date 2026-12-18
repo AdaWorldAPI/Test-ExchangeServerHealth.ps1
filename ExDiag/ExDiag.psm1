@@ -10,7 +10,7 @@
                  Runtime health and import of the HealthChecker results live in ExHealth.psm1 (same folder).
     Output     : Export-ExDiagReport                 (one HTML file + one CSV per table)
     Fix        : Set-ExDiagDatabaseOab               (before/after snapshot + confirmation)
-    Entry      : Invoke-ExDiagnostics
+    Entry      : Invoke-ExDiagnostics, Get-ExDiagHelp (basic command list)
 
     Collectors and analysis are read-only. OAB event deep dive lives in OabDiag.psm1 (same folder).
 #>
@@ -1526,6 +1526,35 @@ function Set-ExDiagDatabaseOab {
 
 #region ---------- entry ----------
 
+function Get-ExDiagHelp {
+    <#
+    .SYNOPSIS
+        Short list of the basic commands of ExDiag, ExHealth and OabDiag. Returns rows (Bereich, Befehl, Zweck).
+    .EXAMPLE
+        Get-ExDiagHelp | Format-Table -AutoSize -Wrap
+    #>
+    [CmdletBinding()] param()
+    $list = @(
+        @('Gesamtlauf', 'Invoke-ExDiagnostics -OutputPath C:\Temp\ExDiag', 'Inventar, Befunde F00-F23, HTML-Bericht und CSV'),
+        @('Gesamtlauf', '  ... -IncludeIisMetabase', 'zusätzlich Extended Protection, Auth-Schalter, IIS-Bindings (F03, F04, F21-F23)'),
+        @('Gesamtlauf', '  ... -IncludeRuntimeHealth [-SkipMapiTest]', 'zusätzlich Laufzeitprüfungen H01-H08 (Dienste, Queues, Datenbankkopien, DAG)'),
+        @('Gesamtlauf', '  ... -IncludeOabDeepDive [-Hours 48]', 'zusätzlich OAB-Eingrenzung Event 17004 (R01-R18)'),
+        @('Gesamtlauf', '  ... -HealthCheckerXmlPath <Ordner>', 'vorhandene HealthChecker-*.xml einlesen'),
+        @('Gesamtlauf', '  ... -HealthCheckerPath <HealthChecker.ps1>', 'HealthChecker ausführen und Ergebnis einlesen'),
+        @('Einzeln', '$inv = Get-ExDiagInventory; Get-ExDiagFinding -Inventory $inv', 'Inventar und Befunde ohne Bericht'),
+        @('Einzeln', '$rt = Get-ExHealthRuntime -Server <Server>; Get-ExHealthFinding -Runtime $rt', 'Laufzeitprüfungen für einzelne Server'),
+        @('OAB', 'Invoke-OabDiagnostics -OutputPath C:\Temp\OabDiag', 'Matrix zu Event 17004 mit Troubleshooting und Fix je Zeile'),
+        @('OAB', 'Test-OabDiagAuthz -Sid <SID>', 'Authz-Aufruf nachstellen; als SYSTEM ausführen (psexec -s)'),
+        @('Fix', 'Enable-OabDiagInheritance, Add-OabDiagTokenGroupsAce, Add-OabDiagWaagMember', 'AD-Korrekturen; Sicherung vorher/nachher, Rückfrage, -WhatIf'),
+        @('Fix', 'Set-OabDiagWebDistribution, Invoke-OabDiagRegeneration, Set-ExDiagDatabaseOab', 'OAB-Verteilung, Neugenerierung, OAB je Datenbank; -WhatIf'),
+        @('Fix', 'Restore-OabDiagAcl -BackupFile <Datei>', 'ACL aus der Sicherung zurückschreiben'),
+        @('Hilfe', 'Get-Command -Module ExDiag, ExHealth, OabDiag', 'alle Befehle'),
+        @('Hilfe', 'Get-Help <Befehl> -Full', 'Parameter und Beispiele'),
+        @('Hilfe', 'ExDiag\README.md, ExDiag\ExDiag.config.psd1', 'Doku; Schwellen, Listen und Texte')
+    )
+    foreach ($x in $list) { [pscustomobject]@{ Bereich = $x[0]; Befehl = $x[1]; Zweck = $x[2] } }
+}
+
 function Invoke-ExDiagnostics {
     <#
     .SYNOPSIS
@@ -1627,4 +1656,4 @@ function Invoke-ExDiagnostics {
 
 Export-ModuleMember -Function Initialize-ExDiagSession, Get-ExDiagServer, Get-ExDiagEndpoint, Get-ExDiagCertificate, Get-ExDiagIisBinding, Get-ExDiagClientProtocol, Get-ExDiagAuthConfig,
     Get-ExDiagOabConfig, Get-ExDiagServerSecurity, Get-ExDiagSpn, Get-ExDiagInventory, Get-ExDiagFinding,
-    Invoke-ExDiagHealthChecker, Export-ExDiagReport, Set-ExDiagDatabaseOab, Invoke-ExDiagnostics
+    Invoke-ExDiagHealthChecker, Export-ExDiagReport, Set-ExDiagDatabaseOab, Invoke-ExDiagnostics, Get-ExDiagHelp

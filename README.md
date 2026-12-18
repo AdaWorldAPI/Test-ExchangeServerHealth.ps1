@@ -26,7 +26,7 @@ In einer PowerShell (5.1 oder 7) mit Zugriff auf github.com:
 iex (irm "https://raw.githubusercontent.com/AdaWorldAPI/Test-ExchangeServerHealth.ps1/master/Install-ExDiag.ps1")
 ```
 
-Das lädt das Repo als ZIP, legt es unter `%USERPROFILE%\ExDiag` ab, entfernt die Download-Markierung mit `Unblock-File` und lädt die drei Module. Auf älteren Windows-Servern vorher TLS 1.2 einschalten; die Fassungen dazu stehen in [Loader.PS1](Loader.PS1).
+Das lädt das Repo als ZIP, legt es unter `%USERPROFILE%\ExDiag` ab, entfernt die Download-Markierung mit `Unblock-File`, lädt die drei Module, gibt die Liste der Grundbefehle aus und öffnet den Ordner im Explorer. Auf älteren Windows-Servern vorher TLS 1.2 einschalten; die Fassungen dazu stehen in [Loader.PS1](Loader.PS1).
 
 Der Einzeiler lässt die Funktion `Install-ExDiag` in der Sitzung zurück. Mit Parametern:
 
@@ -40,11 +40,13 @@ Install-ExDiag -Path C:\Scripts\ExDiag -Force
 | `-Ref` | Branch, Tag oder Commit, Standard `master` |
 | `-Force` | überschreibt Dateien in einem nicht leeren Zielordner; der Ordner wird vorher nach `<Path>.backup-<Zeitstempel>` kopiert |
 | `-WhatIf` | zeigt, was geladen, gesichert und überschrieben würde, ohne etwas zu tun |
+| `-NoOpen` | öffnet den Zielordner nicht im Explorer |
 | `-NoImport` | nur herunterladen und entsperren, zum Beispiel für Server ohne Internetzugang: auf einer Arbeitsstation ausführen und den Ordner kopieren |
 
 Danach in der Exchange Management Shell:
 
 ```powershell
+Get-ExDiagHelp | Format-Table -AutoSize -Wrap     # Liste der Grundbefehle
 Invoke-ExDiagnostics -OutputPath C:\Temp\ExDiag -IncludeRuntimeHealth -IncludeOabDeepDive
 ```
 

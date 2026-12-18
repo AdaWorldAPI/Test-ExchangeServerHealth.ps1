@@ -27,8 +27,11 @@ $A ; iex $A
 
 Install-ExDiag -Path C:\Scripts\ExDiag -Force
 Install-ExDiag -Ref <branch, tag or commit> -NoImport
+Install-ExDiag -Force -NoOpen                      # update an existing folder, do not open it in Explorer
 
 
 # Afterwards, in the Exchange Management Shell
+
+Get-ExDiagHelp | Format-Table -AutoSize -Wrap      # basic command list
 
 Invoke-ExDiagnostics -OutputPath C:\Temp\ExDiag -IncludeRuntimeHealth -IncludeOabDeepDive
