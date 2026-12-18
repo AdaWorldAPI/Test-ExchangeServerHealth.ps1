@@ -201,6 +201,8 @@ Die OAB-Eingrenzung liest Eventlogs lokal und über einen XML-Filter (`Get-WinEv
 
 `Export-OabDiagLocalData` schreibt `OabDiag-Local-<Rechner>-<Zeit>.json`. Die Datei enthält Rechnername, Ersteller, die gefilterten Events (Text bis 400 Zeichen), den Registrywert und die ACL als SDDL. Auf dem DC genügt die Datei `OabDiag.psm1`; Exchange-Cmdlets braucht der Export nicht, für die ACL das AD-Modul. Den DN des Kontos nennt der Lauf auf dem Exchange-Server in seinem Hinweis.
 
+Eine Datei zählt nur als vollständig gelesen, wenn ihr Zeitraum (`-Hours` beim Export) mindestens so weit zurückreicht wie der des Laufs und sie nicht älter ist als `LocalDataMaxAgeHours` (Standard 12 Stunden, `ExDiag.config.psd1`). Sonst bleiben gefundene Events in der Tabelle, die betroffenen Zeilen werden aber „Ungeprüft" statt „Ausgeschlossen". Dateien anderer Exchange-Server als des generierenden werden übersprungen. Ein DC, der benannt ist und zusätzlich eine Datei geliefert hat, zählt einmal.
+
 Was aus keiner Quelle gelesen wurde, gilt als nicht gelesen: Die Zeilen zu Remote SAM (R11), ACL-Replikation (R12, braucht zwei DCs) und die DC-Seite der Eventauswertung bleiben dann „Ungeprüft".
 
 ### Fernabfrage als Ausnahme

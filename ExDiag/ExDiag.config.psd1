@@ -61,6 +61,10 @@
         # Alter der neuesten OAB-Datei in Stunden, ab dem R17 „veraltet" meldet
         OabFileMaxAgeHours = 24
 
+        # Dateien aus Export-OabDiagLocalData, die älter sind, gelten als unvollständig gelesen ("Ungeprüft" statt
+        # "Ausgeschlossen"). Ebenso Dateien, deren Zeitraum (-Hours beim Export) kürzer ist als der des Laufs.
+        LocalDataMaxAgeHours = 12
+
         # Ausnahme Fernabfrage: Domain Controller, die die OAB-Eingrenzung über das Netz abfragen darf (Eventlogs
         # System und NTLM/Operational per RPC, Registry RestrictRemoteSam per WinRM, ACL per LDAP). Leer = kein DC
         # wird abgefragt. Vorgesehen ist der lokale Weg: auf dem DC Export-OabDiagLocalData ausführen und die Datei

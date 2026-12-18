@@ -30,6 +30,7 @@ function Get-OabDiagConfig {
     $cfg = @{
         EventHours = 48
         OabFileMaxAgeHours = 24
+        LocalDataMaxAgeHours = 12
         DomainControllers = @()
         Events = $null
         Texts = @{}
@@ -355,7 +356,10 @@ function Get-OabDiagEvents {
         # objects from Import-OabDiagLocalData
         $LocalData = @()
     )
-    $start = (Get-Date).AddHours(-$Hours)
+    $now   = Get-Date
+    $start = $now.AddHours(-$Hours)
+    $maxAge = [double](Get-OabDiagConfig).LocalDataMaxAgeHours
+    $exchangeShort = ($ExchangeServer -split '\.')[0]
     $defs  = @(Get-OabDiagEventDefinition)    # keep an array even for a single configured definition
     if ($IncludeSecurityLog) {
         $defs += @{ Role = 'Exchange'; Log = 'Security'; Ids = 4625; Provider = 'Security-Auditing'; Topic = 'Fehlgeschlagene Anmeldung' }
@@ -387,6 +391,14 @@ function Get-OabDiagEvents {
         # 1. files written locally on the computer itself
         foreach ($ld in @($LocalData)) {
             if ($null -eq $ld -or $ld.Role -ne $role) { continue }
+            # Exchange files count only when they come from the generating server
+            if ($role -eq 'Exchange' -and $ld.Computer -ine $exchangeShort) {
+                if (-not $noted.ContainsKey('skip|' + $ld.File)) {
+                    $errors.Add(('Import {0}: übersprungen, {1} ist nicht der generierende Server {2}' -f $ld.File, $ld.Computer, $ExchangeServer))
+                    $noted['skip|' + $ld.File] = $true
+                }
+                continue
+            }
             $entry = $null
             foreach ($l in @($ld.Logs)) { if ($l.Log -eq $log) { $entry = $l } }
             if ($null -eq $entry) { continue }
@@ -397,14 +409,34 @@ function Get-OabDiagEvents {
                 $access.Add([pscustomobject]@{ Computer = $ld.Computer; Role = $role; Log = $log; Access = 'Import'; Result = 'nicht lesbar' })
                 continue
             }
-            $sources++
+            # The file covers [Created - Hours, Created]. It must reach back to the requested start and must
+            # not be older than LocalDataMaxAgeHours; otherwise the log counts as not fully read.
+            $covered = $false; $why = 'Erstellzeit der Datei nicht lesbar'
+            if ($ld.CreatedTime -and $ld.Hours) {
+                $fileStart = ([datetime]$ld.CreatedTime).AddHours(-[double]$ld.Hours)
+                $covered = $true
+                if ($fileStart -gt $start.AddMinutes(10)) { $covered = $false; $why = ('Datei reicht nur {0} Stunden zurück, verlangt sind {1}' -f $ld.Hours, $Hours) }
+                if ([datetime]$ld.CreatedTime -lt $now.AddHours(-$maxAge)) { $covered = $false; $why = ('Datei ist älter als {0} Stunden (erzeugt {1:dd.MM.yyyy HH:mm})' -f $maxAge, $ld.CreatedTime) }
+            }
             $n = 0
             foreach ($e in @($ld.Events)) {
                 if ($e.Log -ne $log -or -not $idMap.ContainsKey([int]$e.Id)) { continue }
                 if ($e.Time -lt $start) { continue }
                 $events.Add($e); $n++
             }
-            $access.Add([pscustomobject]@{ Computer = $ld.Computer; Role = $role; Log = $log; Access = 'Import'; Result = ('{0} Events' -f $n) })
+            if ($covered) {
+                $sources++
+                $access.Add([pscustomobject]@{ Computer = $ld.Computer; Role = $role; Log = $log; Access = 'Import'; Result = ('{0} Events' -f $n) })
+            }
+            else {
+                # events found stay in the table; the absence of events proves nothing for this log
+                $failed[$k] = $true
+                if (-not $noted.ContainsKey('cov|' + $ld.File)) {
+                    $errors.Add(('Import {0}: Zeitraum unvollständig - {1}' -f $ld.File, $why))
+                    $noted['cov|' + $ld.File] = $true
+                }
+                $access.Add([pscustomobject]@{ Computer = $ld.Computer; Role = $role; Log = $log; Access = 'Import'; Result = ('{0} Events, Zeitraum unvollständig' -f $n) })
+            }
         }
 
         # 2. live reads: local without network, remote only where it was asked for
@@ -678,14 +710,14 @@ function Get-OabDiagState {
     } catch { $s.Errors.Add('ACL-Prüfung: ' + $_.Exception.Message) }
 
     # --- ACL of the account on several DCs: named DCs (LDAP) and files written on DCs ---
+    # One observation per DC: a DC that is named and also delivered a file counts once, with the live value.
+    $namedDc = @{}
     try {
-        $sddl = @{}
+        $aclBy = @{}
         foreach ($dc in $Context.DomainControllers) {
-            try {
-                $v = (Get-OabDiagAclInfo -DistinguishedName $Context.UserDn -Server $dc).Sddl
-                if (-not $sddl.ContainsKey($v)) { $sddl[$v] = New-Object System.Collections.Generic.List[string] }
-                $sddl[$v].Add($dc)
-            }
+            $id = ($dc -split '\.')[0].ToLower()
+            $namedDc[$id] = $true
+            try { $aclBy[$id] = [pscustomobject]@{ Name = [string]$dc; Sddl = (Get-OabDiagAclInfo -DistinguishedName $Context.UserDn -Server $dc).Sddl } }
             catch { $s.Errors.Add(('ACL von {0}: {1}' -f $dc, $_.Exception.Message)) }
         }
         foreach ($ld in @($LocalData)) {
@@ -693,14 +725,19 @@ function Get-OabDiagState {
             if ($ld.AccountDn -and $Context.UserDn -and $ld.AccountDn -ne $Context.UserDn) {
                 $s.Errors.Add(('ACL aus {0}: Datei gilt für ein anderes Konto ({1})' -f $ld.File, $ld.AccountDn)); continue
             }
-            if (-not $sddl.ContainsKey($ld.AclSddl)) { $sddl[$ld.AclSddl] = New-Object System.Collections.Generic.List[string] }
-            $sddl[$ld.AclSddl].Add($ld.Computer + ' (Import)')
+            $id = ($ld.Computer -split '\.')[0].ToLower()
+            if ($aclBy.ContainsKey($id)) { continue }
+            $aclBy[$id] = [pscustomobject]@{ Name = $ld.Computer + ' (Import)'; Sddl = [string]$ld.AclSddl }
         }
-        if ($sddl.Count -ge 1) {
-            # a comparison needs at least two DCs that answered
-            $answered = 0
-            foreach ($k in $sddl.Keys) { $answered += $sddl[$k].Count }
-            if ($answered -ge 2) { $s.AclConsistent = ($sddl.Count -eq 1) }
+        if ($aclBy.Count -ge 1) {
+            $sddl = @{}
+            foreach ($id in $aclBy.Keys) {
+                $v = $aclBy[$id].Sddl
+                if (-not $sddl.ContainsKey($v)) { $sddl[$v] = New-Object System.Collections.Generic.List[string] }
+                $sddl[$v].Add($aclBy[$id].Name)
+            }
+            # a comparison needs two different DCs
+            if ($aclBy.Count -ge 2) { $s.AclConsistent = ($sddl.Count -eq 1) }
             $parts = New-Object System.Collections.Generic.List[string]
             foreach ($k in $sddl.Keys) { $parts.Add(($sddl[$k] -join '+')) }
             $s.AclDetail = 'Varianten: ' + ($parts -join ' | ') + '; Exchange nutzt: ' + ($Context.ExchangeDcs -join ', ')
@@ -711,6 +748,8 @@ function Get-OabDiagState {
     $regRows = New-Object System.Collections.Generic.List[object]
     foreach ($ld in @($LocalData)) {
         if ($null -eq $ld -or $ld.Role -ne 'DC' -or -not $ld.SamRead) { continue }
+        # a named DC is read live below (unless -SkipDcRegistry); its file is then not counted a second time
+        if (-not $SkipDcRegistry -and $namedDc.ContainsKey(($ld.Computer -split '\.')[0].ToLower())) { continue }
         $regRows.Add([pscustomobject]@{ Computer = $ld.Computer + ' (Import)'; Sddl = [string]$ld.SamSddl; AuditOnly = $ld.SamAuditOnly })
     }
     if (-not $SkipDcRegistry -and @($Context.DomainControllers).Count -gt 0) {
@@ -1130,8 +1169,15 @@ function Import-OabDiagLocalData {
                 OabGuid = [string](Get-OabDiagField $e 'OabGuid'); OabName = [string](Get-OabDiagField $e 'OabName'); Message = [string](Get-OabDiagField $e 'Message')
             })
         }
+        $created = Get-OabDiagField $j 'Created'
+        $createdTime = $null
+        if ($created -is [datetime]) { $createdTime = $created.ToLocalTime() }
+        elseif ($created) {
+            try { $createdTime = ([datetime]::Parse([string]$created, [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind)).ToLocalTime() }
+            catch { $errors.Add(('{0}: Erstellzeit nicht lesbar' -f $file.Name)) }
+        }
         $items.Add([pscustomobject]@{
-            Computer = $computer; Role = $role; Created = [string](Get-OabDiagField $j 'Created'); Hours = Get-OabDiagField $j 'Hours'
+            Computer = $computer; Role = $role; Created = [string]$created; CreatedTime = $createdTime; Hours = Get-OabDiagField $j 'Hours'
             Operator = [string](Get-OabDiagField $j 'Operator'); Logs = $logs.ToArray(); Events = $events.ToArray()
             SamRead = [bool](Get-OabDiagField $j 'SamRead'); SamSddl = [string](Get-OabDiagField $j 'SamSddl'); SamAuditOnly = Get-OabDiagField $j 'SamAuditOnly'
             AccountDn = [string](Get-OabDiagField $j 'AccountDn'); AclSddl = [string](Get-OabDiagField $j 'AclSddl'); File = $file.Name
