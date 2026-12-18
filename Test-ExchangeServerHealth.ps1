@@ -1631,9 +1631,9 @@ if ($($dags.count) -gt 0)
     {
         
         #Strings for use in the HTML report/email
-        $dagsummaryintro = "<p>Database Availability Group <strong>$($dag.Name)</strong> Health Summary:</p>"
-        $dagdetailintro = "<p>Database Availability Group <strong>$($dag.Name)</strong> Health Details:</p>"
-        $dagmemberintro = "<p>Database Availability Group <strong>$($dag.Name)</strong> Member Health:</p>"
+        $dagsummaryintro = "<p>Database Availability Group <strong>$(ConvertTo-HtmlText ($dag.Name))</strong> Health Summary:</p>"
+        $dagdetailintro = "<p>Database Availability Group <strong>$(ConvertTo-HtmlText ($dag.Name))</strong> Health Details:</p>"
+        $dagmemberintro = "<p>Database Availability Group <strong>$(ConvertTo-HtmlText ($dag.Name))</strong> Member Health:</p>"
 
         $dagdbcopyReport = @()      #Database copy health report
         $dagciReport = @()          #Content Index health report
