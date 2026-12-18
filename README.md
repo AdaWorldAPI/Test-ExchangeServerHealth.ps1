@@ -11,8 +11,8 @@ Fork von `Test-ExchangeServerHealth.ps1` (Paul Cunningham, upstream nicht mehr g
 | [Loader.PS1](Loader.PS1) | Einzeiler zum Starten von `Install-ExDiag.ps1` direkt von GitHub (1-, 2- und 3-Zeilen-Fassung, `iex (irm …)`) | [Schnellstart](#schnellstart) |
 | [Install-ExDiag.ps1](Install-ExDiag.ps1) | lädt das Repo herunter, entsperrt die Dateien und lädt die Module | [Schnellstart](#schnellstart) |
 | [Test-ExchangeServerHealth.ps1](Test-ExchangeServerHealth.ps1) | Zustandsbericht je Server und DAG (Konsole, HTML, Mail), V1.18 | [Abschnitt unten](#test-exchangeserverhealthps1) |
-| [ExDiag/ExDiag.psm1](ExDiag/ExDiag.psm1) | Sitzung, Inventar (Endpunkte, Authentifizierungsmethoden, Zertifikate mit Art und Quelle, IMAP/POP-Zertifikatsname, OAuth, Federation, OAB je Datenbank), Befunde F00–F20, HealthChecker-Aufruf, HTML-Bericht | [ExDiag](ExDiag/README.md#exdiag--inventar-und-konsistenz) |
-| [ExDiag/ExHealth.psm1](ExDiag/ExHealth.psm1) | Laufzeitprüfungen H01–H07, Import der HealthChecker-Ergebnisse | [Laufzeitzustand](ExDiag/README.md#laufzeitzustand-exhealthpsm1), [HealthChecker](ExDiag/README.md#healthchecker) |
+| [ExDiag/ExDiag.psm1](ExDiag/ExDiag.psm1) | Sitzung, Inventar (Endpunkte, Authentifizierungsmethoden, Zertifikate mit Art und Quelle, IIS-Bindings, IMAP/POP-Zertifikatsname, OAuth, Federation, OAB je Datenbank), Befunde F00–F20, HealthChecker-Aufruf, HTML-Bericht | [ExDiag](ExDiag/README.md#exdiag--inventar-und-konsistenz) |
+| [ExDiag/ExHealth.psm1](ExDiag/ExHealth.psm1) | Laufzeitprüfungen H01–H08 (mit DAG-Netzwerken), Import der HealthChecker-Ergebnisse | [Laufzeitzustand](ExDiag/README.md#laufzeitzustand-exhealthpsm1), [HealthChecker](ExDiag/README.md#healthchecker) |
 | [ExDiag/OabDiag.psm1](ExDiag/OabDiag.psm1) | Eingrenzung von OAB-Event 17004 (R01–R18), Fixes mit Sicherung und Rückfrage | [OabDiag](ExDiag/README.md#oabdiag--eingrenzung-von-oab-fehlern-event-17004) |
 | [ExDiag/ExDiag.config.psd1](ExDiag/ExDiag.config.psd1) | Daten der Module: Schwellen, Event-Definitionen, Endpunktliste, Ausnahmen, Textersetzungen | [Konfiguration](ExDiag/README.md#konfiguration-exdiagconfigpsd1) |
 | [ExDiag/README.md](ExDiag/README.md) | vollständige Doku der Module | – |
@@ -63,9 +63,10 @@ Die Module sind nicht signiert. Unter der Ausführungsrichtlinie `AllSigned` lad
 |---|---|---|
 | Gesamtlauf mit HTML-Bericht | `Invoke-ExDiagnostics` | [Schalter](ExDiag/README.md#exdiag--inventar-und-konsistenz) |
 | Was eingesammelt wird | `Get-ExDiagInventory` | [Tabelle](ExDiag/README.md#was-eingesammelt-wird) |
-| Konsistenzbefunde F00–F20 | `Get-ExDiagFinding` | [Befunde](ExDiag/README.md#befunde-get-exdiagfinding) |
+| Konsistenzbefunde F00–F23 | `Get-ExDiagFinding` | [Befunde](ExDiag/README.md#befunde-get-exdiagfinding) |
 | HealthChecker ausführen und einlesen | `Invoke-ExDiagHealthChecker`, `Import-ExHealthChecker` | [HealthChecker](ExDiag/README.md#healthchecker) |
-| Laufzeitprüfungen H01–H07 | `Get-ExHealthRuntime`, `Get-ExHealthFinding` | [Laufzeitzustand](ExDiag/README.md#laufzeitzustand-exhealthpsm1) |
+| IIS-Bindings und gebundene Zertifikate F21–F23 | `Get-ExDiagIisBinding` | [IIS-Bindings](ExDiag/README.md#iis-bindings-f21f23) |
+| Laufzeitprüfungen H01–H08 | `Get-ExHealthRuntime`, `Get-ExHealthFinding` | [Laufzeitzustand](ExDiag/README.md#laufzeitzustand-exhealthpsm1) |
 | OAB-Event 17004 eingrenzen | `Invoke-OabDiagnostics` | [Ablauf](ExDiag/README.md#ablauf), [Matrix](ExDiag/README.md#matrix) |
 | Authz-Aufruf nachstellen | `Test-OabDiagAuthz` | [Authz-Repro](ExDiag/README.md#authz-repro-richtig-ausführen) |
 | Fixes mit Sicherung vorher/nachher | `Enable-OabDiagInheritance`, `Add-OabDiagWaagMember`, `Set-OabDiagWebDistribution`, `Set-ExDiagDatabaseOab` u. a. | [Fixes](ExDiag/README.md#fixes-sicherung-und-rückfrage) |

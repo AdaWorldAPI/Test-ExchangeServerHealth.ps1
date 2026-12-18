@@ -46,10 +46,10 @@ Ausgabe: `ExDiag-Report-*.html` (alle Tabellen in einer Datei), je Tabelle eine 
 | Schalter | Wirkung |
 |---|---|
 | `-SessionMethod Auto/Existing/Remote/SnapIn`, `-Server` | Auto nimmt vorhandene Cmdlets, sonst Remote PowerShell (Kerberos), sonst das Snap-in. Das Snap-in umgeht RBAC und ist nur der Ausweg, wenn Remote PowerShell nicht geht. |
-| `-IncludeIisMetabase` | fragt IIS jedes Servers ab (langsamer); liefert Extended Protection und die Basic/Windows/Forms/OAuth/ADFS-Schalter |
+| `-IncludeIisMetabase` | fragt IIS jedes Servers ab (langsamer); liefert Extended Protection, die Basic/Windows/Forms/OAuth/ADFS-Schalter und per WinRM die IIS-Sites mit Bindings und gebundenem Zertifikat (F21–F23) |
 | `-SkipServerSecurity` | lässt die Registry-Abfrage (NTLM/LSA) per WinRM weg |
 | `-IncludeOabDeepDive`, `-Hours` | hängt `Invoke-OabDiagnostics` an |
-| `-IncludeRuntimeHealth`, `-SkipMapiTest` | hängt die Laufzeitprüfungen aus `ExHealth.psm1` an (H01–H07) |
+| `-IncludeRuntimeHealth`, `-SkipMapiTest` | hängt die Laufzeitprüfungen aus `ExHealth.psm1` an (H01–H08) |
 | `-HealthCheckerXmlPath` | liest vorhandene `HealthChecker-*.xml` aus einem Ordner ein, ohne HealthChecker zu starten |
 | `-HealthCheckerPath` | führt `HealthChecker.ps1` gegen alle Server aus, baut dessen HTML-Bericht und übernimmt die rot/gelb markierten Zeilen in die Befundtabelle |
 | `-CertWarnDays` | Schwelle für Zertifikatsablauf, Standard 60 |
@@ -61,6 +61,7 @@ Ausgabe: `ExDiag-Report-*.html` (alle Tabellen in einer Datei), je Tabelle eine 
 | `Get-ExDiagServer` | Server, Version, Generation (2013/2016/2019/SE aus dem Build), Standort |
 | `Get-ExDiagEndpoint` | MAPI, EWS, OAB, OWA, ECP, ActiveSync, Autodiscover, PowerShell, Outlook Anywhere, SCP: URLs, Hostnamen, IIS-/interne/externe Authentifizierungsmethoden |
 | `Get-ExDiagCertificate` | Zertifikate je Server: Dienste, Ablauf, Status, Namen, Art (OAuth, Federation, Exchange-Standard, WMSvc, Dienstzertifikat) und Quelle (siehe F20) |
+| `Get-ExDiagIisBinding` | IIS-Sites und http/https-Bindings je Server (nur mit `-IncludeIisMetabase`): IP, Port, Hostheader, SNI, Central Certificate Store, gebundenes Zertifikat mit Ablauf, Namen, Art und Quelle |
 | `Get-ExDiagClientProtocol` | IMAP- und POP-Einstellungen je Server: `X509CertificateName`, Verbindungsnamen, dazu das Zertifikat, auf das der Name zeigt |
 | `Get-ExDiagAuthConfig` | OAuth-Zertifikat (aktuell/nächstes/vorheriges), Federation Trust mit Zertifikaten, Federated Organization Identifier, Auth-Server, Partneranwendungen, Intra-Organization Connectors, Organisationsschalter |
 | `Get-ExDiagOabConfig` | OABs mit `GlobalWebDistributionEnabled`, VDir-Liste, GeneratingMailbox; OAB je Datenbank (explizit oder Standard); Address Book Policies; Arbitration-Mailboxes mit Server-Generation |
@@ -92,6 +93,9 @@ Ausgabe: `ExDiag-Report-*.html` (alle Tabellen in einer Datei), je Tabelle eine 
 | F18 | MAPI/HTTP und Outlook Anywhere je Server gleich: Hostnamen intern/extern, IIS-Authentifizierung, OA-Client-Authentifizierung intern und extern an MAPI aktiv; höchstens „Verdacht" | manuell |
 | F19 | übrige Exchange-Zertifikate gültig: OAuth, Federation, Exchange-Standard, WMSvc, IMAP/POP/UM und Zertifikate ohne Dienst (F06 deckt IIS/SMTP ab) | manuell |
 | F20 | IMAP/POP: `X509CertificateName` zeigt auf ein gültiges Zertifikat mit zugewiesenem Dienst; Quelle des Zertifikats; Abgleich mit den Verbindungsnamen | manuell |
+| F21 | Front End :443 und Back End :444: https-Binding vorhanden, Zertifikat im Speicher, gültig, mit privatem Schlüssel (nur mit `-IncludeIisMetabase`) | manuell |
+| F22 | Front-End-Binding: das gebundene Zertifikat deckt die Endpunkt-Hostnamen des Servers; Quelle des Zertifikats; Abweichung zwischen Binding und IIS-Zuweisung laut `Get-ExchangeCertificate` (nur mit `-IncludeIisMetabase`) | manuell |
+| F23 | zusätzliche Sites, Ports, Hostheader-, SNI- und IP-Bindings; Binding-Aufbau und Front-End-Zertifikat auf allen Servern gleich (nur mit `-IncludeIisMetabase`) | manuell |
 
 Status wie in der OAB-Matrix, zusätzlich **Info**. `Get-ExDiagFinding` arbeitet nur auf dem Inventar und greift nicht auf die Umgebung zu.
 
@@ -124,6 +128,22 @@ Der Auslieferungszustand (Servername mit Exchange-Standardzertifikat) erscheint 
 
 **Abdeckung:** Liefert ein Server keine Zertifikate (Abfrage gescheitert), nennen die Zertifikatsbefunde F06–F10, F19 und F20 diesen Server im Befund, und ein sonst unauffälliges Ergebnis wird „Ungeprüft".
 
+### IIS-Bindings (F21–F23)
+
+`Get-ExchangeCertificate` zeigt, welchen Zertifikaten der Dienst IIS zugewiesen ist. Welches Zertifikat ein Binding verwendet, steht nur im IIS des Servers. `Get-ExDiagIisBinding` liest deshalb per WinRM auf jedem Server die Sites mit ihren Bindings (Modul WebAdministration) und sucht das gebundene Zertifikat im Zertifikatsspeicher des Servers. Art und Quelle des Zertifikats kommen aus `Get-ExDiagCertificate` (Tabelle unter F20).
+
+| Befund | Bewertung |
+|---|---|
+| F21 | „Bestätigt": https-Binding fehlt, kein Zertifikat gebunden, Zertifikat nicht im Speicher, abgelaufen oder ohne privaten Schlüssel. „Verdacht": Ablauf innerhalb von `-CertWarnDays`. „Ungeprüft": Binding nutzt den Central Certificate Store. |
+| F22 | Geprüft werden die https-URLs der Endpunkte (http-URLs brauchen kein Zertifikat). Je Hostname zählen nur Bindings auf dem Port der URL: das Binding mit diesem Hostheader, sonst das Binding ohne Hostheader. „Bestätigt": Hostname oder Hostheader steht nicht im gebundenen Zertifikat, oder es gibt kein Binding für den Hostnamen. „Verdacht": das gebundene Zertifikat ist laut `Get-ExchangeCertificate` nicht für IIS aktiviert. Die Bindings mit Zertifikat, Art, Quelle und Restlaufzeit stehen immer im Befund. |
+| F23 | „Info": zusätzliche Site, zusätzlicher Port, Hostheader, SNI, Central Certificate Store, feste IP. „Verdacht": Zertifikat eines zusätzlichen Bindings fehlt oder ist abgelaufen, Binding-Aufbau oder Front-End-Zertifikat unterscheiden sich zwischen den Servern. |
+
+Die erwarteten Sites und Ports stehen in `ExDiag.config.psd1` unter `IisSites`. Eine eigene Site für OWA/ECP erscheint in F23 und wird in F22 geprüft, wenn sie dort mit `Role = 'FrontEnd'` eingetragen ist.
+
+**Abdeckung:** Ein Server, dessen IIS nicht gelesen wurde (WinRM nicht erreichbar, WebAdministration fehlt), steht in F21–F23 im Befund, und ein sonst unauffälliges Ergebnis wird „Ungeprüft".
+
+Der Zertifikats-Hash eines Bindings liegt in HTTP.sys, die IIS-Konfiguration enthält nur IP, Port und Hostheader. WebAdministration liefert den Hash aus HTTP.sys; ein Binding ohne HTTP.sys-Eintrag erscheint deshalb in F21 als „kein Zertifikat gebunden". Einen getrennten Abgleich gegen `netsh http show sslcert` gibt es nicht.
+
 ### HealthChecker
 
 `Invoke-ExDiagHealthChecker` startet das Skript nur mit gültiger Microsoft-Signatur. `-Download` holt die aktuelle Fassung von GitHub und fragt vorher nach.
@@ -141,6 +161,9 @@ Der Auslieferungszustand (Servername mit Exchange-Standardzertifikat) erscheint 
 | H05 | Datenbankkopien Mounted/Healthy, Copy- und Replay-Queue klein, Index in Ordnung | `Get-MailboxDatabaseCopyStatus` |
 | H06 | Replikationsprüfung der DAG-Mitglieder ohne Fehler | `Test-ReplicationHealth` |
 | H07 | MAPI-Anmeldung an allen eingebundenen Datenbanken | `Test-MAPIConnectivity` |
+| H08 | DAG-Netzwerke: Subnetze und Schnittstellen Up, Rollen MAPI/Replikation plausibel | `Get-DatabaseAvailabilityGroupNetwork` |
+
+H08 je DAG: „Bestätigt" bei einer Schnittstelle oder einem Subnetz, das nicht `Up` ist. „Verdacht" bei keinem oder mehreren Netzen mit `MapiAccessEnabled`, keinem Netz mit `ReplicationEnabled`, weniger Schnittstellen im MAPI-Netz als DAG-Mitglieder oder einem Netz, dessen Name auf iSCSI/Backup deutet (`DagNetworkIgnorePattern`) und nicht ignoriert wird. Ein einzelnes kombiniertes Netz für MAPI und Replikation und `ManualDagNetworkConfiguration` stehen als Text im Befund und werden nicht bewertet. H06 prüft den Zustand der Replikation, H08 die Konfiguration der Netze.
 
 Schwellen sind Parameter von `Get-ExHealthFinding` (`-QueueWarn 80`, `-QueueHigh 100`, `-CopyQueueWarn 8`, `-ReplayQueueWarn 100`). Verzögerte Kopien zählen bei der Replay-Queue nicht. `Get-ExHealthFinding` arbeitet nur auf den eingesammelten Daten.
 

@@ -21,6 +21,13 @@
         # Protokolle, an denen F05 OAuth erwartet, wenn Modern Auth aktiv ist
         OAuthProtocols = @('MAPI', 'EWS', 'OAB', 'Autodiscover')
 
+        # IIS-Sites und Ports, die F21 auf jedem Server erwartet. Role = FrontEnd: gegen diese Bindings prüft F22
+        # die Endpunkt-Hostnamen. Alle übrigen Sites und Ports führt F23 als zusätzliche Bindings.
+        IisSites = @(
+            @{ Site = 'Default Web Site';  Port = 443; Role = 'FrontEnd' }
+            @{ Site = 'Exchange Back End'; Port = 444; Role = 'BackEnd' }
+        )
+
         # HealthChecker: Bezugsquelle und Muster, das im Betreff des Signaturzertifikats stehen muss
         HealthCheckerUri    = 'https://github.com/microsoft/CSS-Exchange/releases/latest/download/HealthChecker.ps1'
         HealthCheckerSigner = 'O=Microsoft Corporation'
@@ -39,6 +46,9 @@
         # Zustände von Datenbankkopien und Suchindex, die als in Ordnung gelten (H05)
         OkCopyStatus = @('Mounted', 'Healthy')
         OkIndexState = @('Healthy', 'NotApplicable', 'Disabled', 'AutoSuspended', '')
+
+        # DAG-Netzwerke, deren Name oder Beschreibung auf dieses Muster passt, sollten IgnoreNetwork tragen (H08)
+        DagNetworkIgnorePattern = 'iscsi|backup|storage'
 
         # maximale Länge eines übernommenen HealthChecker-Textes
         HcMaxDetailLength = 600
@@ -65,7 +75,7 @@
         )
     }
 
-    # Texte je Befund-Id (R01-R18, F00-F17, H01-H07) ersetzen: Troubleshooting, Fix, Logs.
+    # Texte je Befund-Id (R01-R18, F00-F23, H01-H08) ersetzen: Troubleshooting, Fix, Logs.
     # Nicht genannte Ids und Felder behalten den Text aus dem Modul.
     # Beispiel:  R11 = @{ Fix = 'Change über das AD-Team: GPO <Name> anpassen' }
     Texts = @{
