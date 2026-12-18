@@ -133,6 +133,17 @@ Aus einem Code-Review; betrifft vor allem den unbeaufsichtigten Lauf mit `-Alert
 - Die HTML-Datei entsteht nur noch mit `-ReportMode` oder ausdrücklich angegebenem `-ReportFile`.
 - Werte im HTML-Bericht sind HTML-kodiert.
 
+### Änderungen in V1.20
+
+Aus einem zweiten Code-Review; schließt die verbliebenen Stellen, an denen eine gescheiterte Abfrage wie „alles in Ordnung" aussah.
+
+- Scheitert die Abfrage der DAGs, der DAG-Datenbanken oder der Datenbankkopien, steht das in der DAG-Zusammenfassung und zählt als Alarm.
+- `Test-ServiceHealth` ohne Ergebnis und eine leere Warteschlangenabfrage zählen als Alarm.
+- `Test-MapiConnectivity` wird je Datenbank abgefangen; eine fehlgeschlagene Datenbank setzt die Spalte auf Fail.
+- Replikationsprüfungen ohne Ergebnis zeigen Unknown und zählen als Alarm. Prüfungen, die in einer Umgebung regulär ohne Ergebnis bleiben, lassen sich in `$replicationchecksallowednull` am Skriptanfang ausnehmen.
+- Alle Tabellenzellen des HTML-Berichts sind HTML-kodiert.
+- Mit `-Server` und `-ServerList` fragt das Skript in einer Shell ab Exchange 2013 nicht mehr alle Server der Organisation ab.
+
 ## Verwandte Werkzeuge
 
 Eigene Repos, auf die die Befunde und die Doku verweisen. Sie werden nicht mit heruntergeladen.
