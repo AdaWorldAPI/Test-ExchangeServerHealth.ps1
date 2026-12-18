@@ -10,6 +10,16 @@ Drei PowerShell-Module (PS 5.1) im selben Ordner:
 
 **Stand:** Die Module sind gegen keine Exchange-/AD-Umgebung gelaufen und nicht durch einen PowerShell-Parser geprüft. Erst im Testtenant laden.
 
+## Vor dem ersten Laden
+
+Aus GitHub heruntergeladene Dateien (ZIP, Browser) tragen die Download-Markierung von Windows. Die Module sind nicht signiert; mit der Ausführungsrichtlinie `RemoteSigned` lädt PowerShell sie erst nach dem Entsperren:
+
+```powershell
+Get-ChildItem -Path <Ordner des Repos> -Recurse -Include *.ps1,*.psm1 | Unblock-File
+```
+
+Ein `git clone` setzt keine Markierung. `ExDiag.psm1` entsperrt `OabDiag.psm1` und `ExHealth.psm1` vor dem Nachladen selbst, und `HealthChecker.ps1` nach bestandener Signaturprüfung. Unter `AllSigned` laden die Module nicht.
+
 ## ExDiag – Inventar und Konsistenz
 
 ```powershell

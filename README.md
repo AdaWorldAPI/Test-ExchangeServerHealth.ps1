@@ -10,6 +10,12 @@ This fork extends `Test-ExchangeServerHealth.ps1` (unmaintained upstream) for Ex
 
 Documentation (German): [ExDiag/README.md](ExDiag/README.md).
 
+Files downloaded from GitHub as ZIP carry the Windows download mark. Unblock them before the first run:
+
+```powershell
+Get-ChildItem -Path <repo folder> -Recurse -Include *.ps1,*.psm1 | Unblock-File
+```
+
 ## Changes to Test-ExchangeServerHealth.ps1 (V1.18)
 
 - Detects Exchange 2019 and Exchange SE (build 15.2.2562 and later).

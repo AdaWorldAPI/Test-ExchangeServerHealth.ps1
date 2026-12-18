@@ -776,6 +776,8 @@ function Invoke-ExDiagHealthChecker {
     if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') {
         throw ('Signatur von HealthChecker.ps1 nicht gültig ({0}) - Ausführung abgebrochen.' -f $sig.Status)
     }
+    # signature is valid: remove the download mark so the execution policy does not prompt
+    Unblock-File -Path $ScriptPath -ErrorAction SilentlyContinue
     if (-not $PSCmdlet.ShouldProcess(($Server -join ', '), 'HealthChecker.ps1 ausführen (nur lesend)')) { return }
     Write-ExDiagLog ('HealthChecker gegen: {0}' -f ($Server -join ', '))
     & $ScriptPath -Server $Server -OutputFilePath $OutputPath -SkipVersionCheck
@@ -910,6 +912,7 @@ function Invoke-ExDiagnostics {
     if ($IncludeOabDeepDive) {
         $oabModule = Join-Path $PSScriptRoot 'OabDiag.psm1'
         try {
+            Unblock-File -Path $oabModule -ErrorAction SilentlyContinue
             Import-Module $oabModule -ErrorAction Stop -DisableNameChecking
             $oabMatrix = @(Invoke-OabDiagnostics -Hours $Hours -OutputPath (Join-Path $OutputPath 'OabDiag'))
         } catch { $inv.Errors.Add('OAB-Eingrenzung: ' + $_.Exception.Message) }
@@ -923,6 +926,7 @@ function Invoke-ExDiagnostics {
 
     $healthModule = Join-Path $PSScriptRoot 'ExHealth.psm1'
     if ($IncludeRuntimeHealth -or $HealthCheckerPath -or $HealthCheckerXmlPath) {
+        Unblock-File -Path $healthModule -ErrorAction SilentlyContinue
         try { Import-Module $healthModule -ErrorAction Stop -DisableNameChecking }
         catch { $inv.Errors.Add('ExHealth.psm1: ' + $_.Exception.Message) }
     }
