@@ -318,7 +318,7 @@ function Get-ExDiagCertificate {
             $services = [string](Read-ExDiagProp $c 'Services')
             $notAfter = Read-ExDiagProp $c 'NotAfter'
             $days = $null
-            if ($notAfter) { $days = [int]([datetime]$notAfter - $now).TotalDays }
+            if ($notAfter) { $days = [int][math]::Floor(([datetime]$notAfter - $now).TotalDays) }
             $rows.Add([pscustomobject]@{
                 Server = $s; Thumbprint = [string](Read-ExDiagProp $c 'Thumbprint'); Subject = [string](Read-ExDiagProp $c 'Subject')
                 Services = $services; HasIis = ($services -match 'IIS'); HasSmtp = ($services -match 'SMTP')
@@ -363,7 +363,7 @@ function Get-ExDiagAuthConfig {
                 if ($null -eq $c) { continue }
                 $na = Read-ExDiagProp $c 'NotAfter'
                 $days = $null
-                if ($na) { $days = [int]([datetime]$na - (Get-Date)).TotalDays }
+                if ($na) { $days = [int][math]::Floor(([datetime]$na - (Get-Date)).TotalDays) }
                 $fed.Add([pscustomobject]@{
                     Trust = [string](Read-ExDiagProp $t 'Name'); Slot = $slot; Thumbprint = [string](Read-ExDiagProp $c 'Thumbprint')
                     Subject = [string](Read-ExDiagProp $c 'Subject'); NotAfter = $na; DaysLeft = $days
