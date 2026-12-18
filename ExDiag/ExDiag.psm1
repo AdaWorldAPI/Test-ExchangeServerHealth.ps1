@@ -1538,13 +1538,15 @@ function Get-ExDiagHelp {
         @('Gesamtlauf', 'Invoke-ExDiagnostics -OutputPath C:\Temp\ExDiag', 'Inventar, Befunde F00-F23, HTML-Bericht und CSV'),
         @('Gesamtlauf', '  ... -IncludeIisMetabase', 'zusätzlich Extended Protection, Auth-Schalter, IIS-Bindings (F03, F04, F21-F23)'),
         @('Gesamtlauf', '  ... -IncludeRuntimeHealth [-SkipMapiTest]', 'zusätzlich Laufzeitprüfungen H01-H08 (Dienste, Queues, Datenbankkopien, DAG)'),
-        @('Gesamtlauf', '  ... -IncludeOabDeepDive [-Hours 48]', 'zusätzlich OAB-Eingrenzung Event 17004 (R01-R18); fragt keinen DC ab'),
-        @('Gesamtlauf', '  ... -OabDomainController <DC1>,<DC2>', 'nur diese DCs abfragen: Eventlogs, RestrictRemoteSAM, ACL-Vergleich'),
+        @('Gesamtlauf', '  ... -IncludeOabDeepDive [-Hours 48]', 'zusätzlich OAB-Eingrenzung Event 17004 (R01-R18); liest nur lokal, auf dem generierenden Server ausführen'),
+        @('Gesamtlauf', '  ... -OabLocalDataPath <Ordner>', 'Dateien einlesen, die auf DCs lokal mit Export-OabDiagLocalData erzeugt wurden'),
+        @('Gesamtlauf', '  ... -SelectOabDomainController', 'Ausnahme Fernabfrage: DCs in Liste auswählen, Plan bestätigen'),
         @('Gesamtlauf', '  ... -HealthCheckerXmlPath <Ordner>', 'vorhandene HealthChecker-*.xml einlesen'),
         @('Gesamtlauf', '  ... -HealthCheckerPath <HealthChecker.ps1>', 'HealthChecker ausführen und Ergebnis einlesen'),
         @('Einzeln', '$inv = Get-ExDiagInventory; Get-ExDiagFinding -Inventory $inv', 'Inventar und Befunde ohne Bericht'),
         @('Einzeln', '$rt = Get-ExHealthRuntime -Server <Server>; Get-ExHealthFinding -Runtime $rt', 'Laufzeitprüfungen für einzelne Server'),
-        @('OAB', 'Invoke-OabDiagnostics -OutputPath C:\Temp\OabDiag [-DomainController <DC1>,<DC2>]', 'Matrix zu Event 17004 mit Troubleshooting und Fix je Zeile'),
+        @('OAB', 'Invoke-OabDiagnostics -OutputPath C:\Temp\OabDiag [-LocalDataPath <Ordner>]', 'Matrix zu Event 17004 mit Troubleshooting und Fix je Zeile; auf dem generierenden Server ausführen'),
+        @('OAB', 'Export-OabDiagLocalData -OutputPath C:\Temp\OabDiag [-AccountDn <DN>]', 'auf einem DC lokal ausführen: Eventlogs (XML-Filter), RestrictRemoteSam, ACL in eine Datei'),
         @('OAB', 'Test-OabDiagAuthz -Sid <SID>', 'Authz-Aufruf nachstellen; als SYSTEM ausführen (psexec -s)'),
         @('Fix', 'Enable-OabDiagInheritance, Add-OabDiagTokenGroupsAce, Add-OabDiagWaagMember', 'AD-Korrekturen; Sicherung vorher/nachher, Rückfrage, -WhatIf'),
         @('Fix', 'Set-OabDiagWebDistribution, Invoke-OabDiagRegeneration, Set-ExDiagDatabaseOab', 'OAB-Verteilung, Neugenerierung, OAB je Datenbank; -WhatIf'),
@@ -1575,8 +1577,14 @@ function Invoke-ExDiagnostics {
         [switch]$SkipServerSecurity,
         [switch]$IncludeOabDeepDive,
         [int]$Hours = 0,
-        # domain controllers the OAB deep dive may contact; default none (or OabDiag.DomainControllers of the config)
+        # OAB deep dive, local first: folder with files written by Export-OabDiagLocalData on DCs / the generating server
+        [string]$OabLocalDataPath,
+        # domain controllers the OAB deep dive may query over the network; default none
         [string[]]$OabDomainController = @(),
+        # choose those domain controllers from a list (grid view or console menu); the plan must be confirmed
+        [switch]$SelectOabDomainController,
+        # let the OAB deep dive read the generating Exchange server over the network when the run is not on it
+        [switch]$AllowOabRemote,
         [switch]$IncludeRuntimeHealth,
         [switch]$SkipMapiTest,
         [string]$HealthCheckerPath,
@@ -1600,6 +1608,9 @@ function Invoke-ExDiagnostics {
             $oabParams = @{ OutputPath = (Join-Path $OutputPath 'OabDiag') }
             if ($Hours -gt 0) { $oabParams.Hours = $Hours }    # 0 = value from ExDiag.config.psd1
             if (@($OabDomainController).Count -gt 0) { $oabParams.DomainController = $OabDomainController }
+            if ($OabLocalDataPath)          { $oabParams.LocalDataPath = $OabLocalDataPath }
+            if ($SelectOabDomainController) { $oabParams.SelectDomainController = $true }
+            if ($AllowOabRemote)            { $oabParams.AllowRemote = $true }
             $oabMatrix = @(Invoke-OabDiagnostics @oabParams)
         } catch { $inv.Errors.Add('OAB-Eingrenzung: ' + $_.Exception.Message) }
     }

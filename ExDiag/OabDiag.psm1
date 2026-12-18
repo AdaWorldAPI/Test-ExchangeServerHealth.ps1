@@ -265,17 +265,95 @@ function Get-OabDiagEventDefinition {
     )
 }
 
+function Test-OabDiagIsLocal {
+    # True when the name means this computer (short name or FQDN).
+    param([string]$ComputerName)
+    if (-not $ComputerName) { return $false }
+    return (($ComputerName -split '\.')[0] -ieq $env:COMPUTERNAME)
+}
+
+function Get-OabDiagField {
+    # Safe property read for imported (JSON) objects under StrictMode.
+    param($InputObject, [string]$Name)
+    if ($null -eq $InputObject) { return $null }
+    $p = $InputObject.PSObject.Properties[$Name]
+    if ($null -eq $p) { return $null }
+    return $p.Value
+}
+
+function New-OabDiagEventQuery {
+    # XML filter for one log: event ids and start time. The event log service evaluates it, so only the
+    # matching records are returned. Ids go into groups of 20 (an XPath expression takes a limited number of terms).
+    param([Parameter(Mandatory)][string]$Log, [Parameter(Mandatory)][int[]]$Id, [Parameter(Mandatory)][datetime]$Start)
+    $path  = [System.Security.SecurityElement]::Escape($Log)
+    $since = $Start.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append(('<QueryList><Query Id="0" Path="{0}">' -f $path))
+    for ($i = 0; $i -lt $Id.Count; $i += 20) {
+        $last = [Math]::Min($i + 19, $Id.Count - 1)
+        $terms = New-Object System.Collections.Generic.List[string]
+        foreach ($x in $Id[$i..$last]) { $terms.Add(('EventID={0}' -f $x)) }
+        [void]$sb.Append(('<Select Path="{0}">*[System[({1}) and TimeCreated[@SystemTime&gt;=''{2}'']]]</Select>' -f $path, ($terms -join ' or '), $since))
+    }
+    [void]$sb.Append('</Query></QueryList>')
+    return $sb.ToString()
+}
+
+function Read-OabDiagEventLog {
+    # Reads one log with an XML filter. Without -ComputerName the read is local: no network logon, no RPC.
+    param([Parameter(Mandatory)][string]$Log, [Parameter(Mandatory)][int[]]$Id, [Parameter(Mandatory)][datetime]$Start,
+          [string]$ComputerName, [int]$MaxEvents = 2000)
+    $p = @{ FilterXml = (New-OabDiagEventQuery -Log $Log -Id $Id -Start $Start); MaxEvents = $MaxEvents; ErrorAction = 'Stop' }
+    if ($ComputerName) { $p.ComputerName = $ComputerName }
+    $result = [pscustomobject]@{ Events = @(); Read = $true; Error = '' }
+    try { $result.Events = @(Get-WinEvent @p) }
+    catch {
+        $none = ([string]$_.FullyQualifiedErrorId -match 'NoMatchingEventsFound') -or ($_.Exception.Message -match 'No events were found|Es wurden keine Ereignisse')
+        if (-not $none) { $result.Read = $false; $result.Error = $_.Exception.Message }
+    }
+    return $result
+}
+
+function ConvertTo-OabDiagEventRow {
+    # Event record -> row of the event table. Returns nothing when the provider does not match the definition.
+    param([string]$Role, [string]$Computer, [string]$Log, [hashtable]$IdMap, $Record)
+    $d = $IdMap[[int]$Record.Id]
+    if ($null -eq $d) { return }
+    if ($Record.ProviderName -notmatch $d.Provider) { return }
+    $msg = [string]$Record.Message
+    # OAB identity from the full text, so that success and failure can be matched per OAB
+    $oabGuid = ''; $oabName = ''
+    if ($d.Topic -eq 'OAB-Generierung') {
+        if ($msg -match '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}') { $oabGuid = $Matches[0].ToLower() }
+        if ($msg -match '"\\?([^"]+)"') { $oabName = $Matches[1].ToLower() }
+    }
+    if ($msg.Length -gt 400) { $msg = $msg.Substring(0, 400) }
+    return [pscustomobject]@{
+        Role = $Role; Computer = $Computer; Log = $Log; Id = [int]$Record.Id; Provider = [string]$Record.ProviderName
+        Topic = [string]$d.Topic; Time = $Record.TimeCreated; OabGuid = $oabGuid; OabName = $oabName; Message = $msg
+    }
+}
+
 function Get-OabDiagEvents {
     <#
     .SYNOPSIS
-        Collects the relevant events from the generating Exchange server and the DCs (one query per computer and log).
+        Collects the relevant events. Local first: the generating Exchange server is read locally when this runs on it,
+        every other computer comes from a file written there by Export-OabDiagLocalData (-LocalData).
+    .DESCRIPTION
+        Remote reads happen only on request: the generating server with -AllowRemoteExchange, domain controllers
+        only when named in -DomainController. All reads use an XML filter (Get-WinEvent -FilterXml).
+        A log that was read from no source counts as not read, never as "no events".
+        Returns .Events, .Errors, .Failed ("Role|Log" not read) and .Access (which log came from where).
     #>
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][string]$ExchangeServer,
         [string[]]$DomainController = @(),
         [int]$Hours = (Get-OabDiagConfig).EventHours,
-        [switch]$IncludeSecurityLog
+        [switch]$IncludeSecurityLog,
+        [switch]$AllowRemoteExchange,
+        # objects from Import-OabDiagLocalData
+        $LocalData = @()
     )
     $start = (Get-Date).AddHours(-$Hours)
     $defs  = @(Get-OabDiagEventDefinition)    # keep an array even for a single configured definition
@@ -285,9 +363,11 @@ function Get-OabDiagEvents {
     $targets = @{ Exchange = @($ExchangeServer); DC = @($DomainController | Where-Object { $_ }) }
     $events  = New-Object System.Collections.Generic.List[object]
     $errors  = New-Object System.Collections.Generic.List[string]
-    $failed  = @{}    # "Role|Log" of queries that could not be executed (not: returned no events)
+    $access  = New-Object System.Collections.Generic.List[object]
+    $failed  = @{}    # "Role|Log" that could not be read (not: returned no events)
+    $noted   = @{}
 
-    # group definitions per role+log -> one Get-WinEvent call per computer and log
+    # group definitions per role+log -> one query per computer and log
     $byLog = @{}
     foreach ($d in $defs) {
         $k = $d.Role + '|' + $d.Log
@@ -295,48 +375,82 @@ function Get-OabDiagEvents {
         $byLog[$k].Add($d)
     }
 
-    $noDcNoted = $false
     foreach ($k in $byLog.Keys) {
         $role, $log = $k.Split('|')
-        # no computer named for this role: the log counts as not read, never as "no events"
-        if (@($targets[$role]).Count -eq 0) {
-            $failed[$k] = $true
-            if (-not $noDcNoted) { $errors.Add('DC-Eventlogs nicht gelesen: kein Domain Controller angegeben (-DomainController)'); $noDcNoted = $true }
-            continue
-        }
         $idMap = @{}
         foreach ($d in $byLog[$k]) { foreach ($id in $d.Ids) { $idMap[[int]$id] = $d } }
+        $ids = New-Object System.Collections.Generic.List[int]
+        foreach ($id in $idMap.Keys) { $ids.Add([int]$id) }
+        $sources  = 0
+        $imported = @{}
+
+        # 1. files written locally on the computer itself
+        foreach ($ld in @($LocalData)) {
+            if ($null -eq $ld -or $ld.Role -ne $role) { continue }
+            $entry = $null
+            foreach ($l in @($ld.Logs)) { if ($l.Log -eq $log) { $entry = $l } }
+            if ($null -eq $entry) { continue }
+            $imported[$ld.Computer.ToLower()] = $true
+            if (-not $entry.Read) {
+                $failed[$k] = $true
+                $errors.Add(('{0} / {1}: beim lokalen Export nicht lesbar: {2}' -f $ld.Computer, $log, $entry.Error))
+                $access.Add([pscustomobject]@{ Computer = $ld.Computer; Role = $role; Log = $log; Access = 'Import'; Result = 'nicht lesbar' })
+                continue
+            }
+            $sources++
+            $n = 0
+            foreach ($e in @($ld.Events)) {
+                if ($e.Log -ne $log -or -not $idMap.ContainsKey([int]$e.Id)) { continue }
+                if ($e.Time -lt $start) { continue }
+                $events.Add($e); $n++
+            }
+            $access.Add([pscustomobject]@{ Computer = $ld.Computer; Role = $role; Log = $log; Access = 'Import'; Result = ('{0} Events' -f $n) })
+        }
+
+        # 2. live reads: local without network, remote only where it was asked for
         foreach ($computer in $targets[$role]) {
             if (-not $computer) { continue }
-            $raw = @()
-            try {
-                $raw = @(Get-WinEvent -ComputerName $computer -FilterHashtable @{ LogName = $log; Id = @($idMap.Keys); StartTime = $start } -MaxEvents 2000 -ErrorAction Stop)
-            }
-            catch {
-                if ($_.Exception.Message -notmatch 'No events were found|Es wurden keine Ereignisse') {
-                    $errors.Add(('{0} / {1}: {2}' -f $computer, $log, $_.Exception.Message))
-                    $failed[$k] = $true
+            $short = ($computer -split '\.')[0].ToLower()
+            if ($imported.ContainsKey($short)) { continue }
+            $local = Test-OabDiagIsLocal -ComputerName $computer
+            if (-not $local -and $role -eq 'Exchange' -and -not $AllowRemoteExchange) {
+                $failed[$k] = $true
+                $access.Add([pscustomobject]@{ Computer = $computer; Role = $role; Log = $log; Access = 'keiner'; Result = 'nicht gelesen' })
+                if (-not $noted.ContainsKey('exchange')) {
+                    $errors.Add(('Eventlogs von {0} nicht gelesen: der Lauf findet nicht auf diesem Server statt. Dort ausführen, dort Export-OabDiagLocalData ausführen und mit -LocalDataPath einlesen, oder -AllowRemote angeben.' -f $computer))
+                    $noted['exchange'] = $true
                 }
+                continue
             }
-            foreach ($e in $raw) {
-                $d = $idMap[[int]$e.Id]
-                if ($e.ProviderName -notmatch $d.Provider) { continue }
-                $msg = [string]$e.Message
-                # OAB identity from the full text, so that success and failure can be matched per OAB
-                $oabGuid = ''; $oabName = ''
-                if ($d.Topic -eq 'OAB-Generierung') {
-                    if ($msg -match '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}') { $oabGuid = $Matches[0].ToLower() }
-                    if ($msg -match '"\\?([^"]+)"') { $oabName = $Matches[1].ToLower() }
-                }
-                if ($msg.Length -gt 400) { $msg = $msg.Substring(0, 400) }
-                $events.Add([pscustomobject]@{
-                    Role = $role; Computer = $computer; Log = $log; Id = [int]$e.Id; Provider = $e.ProviderName
-                    Topic = $d.Topic; Time = $e.TimeCreated; OabGuid = $oabGuid; OabName = $oabName; Message = $msg
-                })
+            $how = 'remote (RPC)'
+            $readParams = @{ Log = $log; Id = $ids.ToArray(); Start = $start }
+            if ($local) { $how = 'lokal' } else { $readParams.ComputerName = $computer }
+            $res = Read-OabDiagEventLog @readParams
+            if (-not $res.Read) {
+                $errors.Add(('{0} / {1}: {2}' -f $computer, $log, $res.Error))
+                $failed[$k] = $true
+                $access.Add([pscustomobject]@{ Computer = $computer; Role = $role; Log = $log; Access = $how; Result = 'nicht lesbar' })
+                continue
+            }
+            $sources++
+            $n = 0
+            foreach ($e in $res.Events) {
+                $row = ConvertTo-OabDiagEventRow -Role $role -Computer $computer -Log $log -IdMap $idMap -Record $e
+                if ($row) { $events.Add($row); $n++ }
+            }
+            $access.Add([pscustomobject]@{ Computer = $computer; Role = $role; Log = $log; Access = $how; Result = ('{0} Events' -f $n) })
+        }
+
+        # no source at all: the log counts as not read
+        if ($sources -eq 0 -and -not $failed.ContainsKey($k)) {
+            $failed[$k] = $true
+            if ($role -eq 'DC' -and -not $noted.ContainsKey('dc')) {
+                $errors.Add('DC-Eventlogs nicht gelesen: weder eine auf einem DC erzeugte Datei (-LocalDataPath) noch ein benannter DC (-DomainController)')
+                $noted['dc'] = $true
             }
         }
     }
-    return [pscustomobject]@{ Start = $start; Events = $events; Errors = $errors; Failed = $failed }
+    return [pscustomobject]@{ Start = $start; Events = $events; Errors = $errors; Failed = $failed; Access = $access.ToArray() }
 }
 
 function Get-OabDiagEventSummary {
@@ -429,8 +543,13 @@ function Get-OabDiagState {
         [Parameter(Mandatory)]$Context,
         [Parameter(Mandatory)]$EventData,
         [switch]$SkipDcRegistry,
-        [switch]$SkipAuthz
+        [switch]$SkipAuthz,
+        # read boot time and OAB files of the generating server over the network when this does not run on it
+        [switch]$AllowRemoteExchange,
+        # objects from Import-OabDiagLocalData
+        $LocalData = @()
     )
+    $onServer = Test-OabDiagIsLocal -ComputerName $Context.ServerName
     $s = @{
         Errors = New-Object System.Collections.Generic.List[string]
         OabGenCount = $Context.OabGenCount; DbMounted = $Context.DbMounted; Server = $Context.ServerName
@@ -533,9 +652,14 @@ function Get-OabDiagState {
         if ($exs.Count -gt 0) { $changes += $exs[0].whenChanged }
         $s.LastGroupChange = @($changes | Sort-Object -Descending)[0]
         try {
-            $os = Get-CimInstance -ClassName Win32_OperatingSystem -ComputerName $Context.ServerName -ErrorAction Stop
-            $s.LastBoot = $os.LastBootUpTime
-            $s.GroupChangedAfterBoot = ($s.LastGroupChange -gt $s.LastBoot)
+            $os = $null
+            if ($onServer) { $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop }
+            elseif ($AllowRemoteExchange) { $os = Get-CimInstance -ClassName Win32_OperatingSystem -ComputerName $Context.ServerName -ErrorAction Stop }
+            else { $s.Errors.Add(('Bootzeit von {0} nicht gelesen (Lauf nicht auf diesem Server, -AllowRemote nicht angegeben)' -f $Context.ServerName)) }
+            if ($os) {
+                $s.LastBoot = $os.LastBootUpTime
+                $s.GroupChangedAfterBoot = ($s.LastGroupChange -gt $s.LastBoot)
+            }
         } catch { $s.Errors.Add('Bootzeit: ' + $_.Exception.Message) }
     } catch { $s.Errors.Add('Server-SIDs/Gruppen: ' + $_.Exception.Message) }
 
@@ -553,7 +677,7 @@ function Get-OabDiagState {
         $s.DomainAce = Test-OabDiagDomainHeadAce -SecurityDescriptor $d.SecurityDescriptor
     } catch { $s.Errors.Add('ACL-Prüfung: ' + $_.Exception.Message) }
 
-    # --- ACL consistent on all DCs? (small, known list -> plain loop) ---
+    # --- ACL of the account on several DCs: named DCs (LDAP) and files written on DCs ---
     try {
         $sddl = @{}
         foreach ($dc in $Context.DomainControllers) {
@@ -563,6 +687,14 @@ function Get-OabDiagState {
                 $sddl[$v].Add($dc)
             }
             catch { $s.Errors.Add(('ACL von {0}: {1}' -f $dc, $_.Exception.Message)) }
+        }
+        foreach ($ld in @($LocalData)) {
+            if ($null -eq $ld -or $ld.Role -ne 'DC' -or -not $ld.AclSddl) { continue }
+            if ($ld.AccountDn -and $Context.UserDn -and $ld.AccountDn -ne $Context.UserDn) {
+                $s.Errors.Add(('ACL aus {0}: Datei gilt für ein anderes Konto ({1})' -f $ld.File, $ld.AccountDn)); continue
+            }
+            if (-not $sddl.ContainsKey($ld.AclSddl)) { $sddl[$ld.AclSddl] = New-Object System.Collections.Generic.List[string] }
+            $sddl[$ld.AclSddl].Add($ld.Computer + ' (Import)')
         }
         if ($sddl.Count -ge 1) {
             # a comparison needs at least two DCs that answered
@@ -575,27 +707,37 @@ function Get-OabDiagState {
         }
     } catch { $s.Errors.Add('ACL-Konsistenz: ' + $_.Exception.Message) }
 
-    # --- RestrictRemoteSAM on DCs (one remoting call for all DCs) ---
+    # --- RestrictRemoteSAM: files written on DCs, and named DCs (one remoting call) unless -SkipDcRegistry ---
+    $regRows = New-Object System.Collections.Generic.List[object]
+    foreach ($ld in @($LocalData)) {
+        if ($null -eq $ld -or $ld.Role -ne 'DC' -or -not $ld.SamRead) { continue }
+        $regRows.Add([pscustomobject]@{ Computer = $ld.Computer + ' (Import)'; Sddl = [string]$ld.SamSddl; AuditOnly = $ld.SamAuditOnly })
+    }
     if (-not $SkipDcRegistry -and @($Context.DomainControllers).Count -gt 0) {
         try {
             $reg = @(Invoke-Command -ComputerName $Context.DomainControllers -ErrorAction SilentlyContinue -ScriptBlock {
                 $v = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa' -ErrorAction SilentlyContinue
                 [pscustomobject]@{ Sddl = [string]$v.RestrictRemoteSam; AuditOnly = $v.RestrictRemoteSamAuditOnlyMode }
             })
+            foreach ($r in $reg) { $regRows.Add([pscustomobject]@{ Computer = [string]$r.PSComputerName; Sddl = [string]$r.Sddl; AuditOnly = $r.AuditOnly }) }
+            if ($reg.Count -lt @($Context.DomainControllers).Count) { $s.Errors.Add('RestrictRemoteSAM: nicht alle angegebenen DCs per Remoting erreichbar') }
+        } catch { $s.Errors.Add('RestrictRemoteSAM: ' + $_.Exception.Message) }
+    }
+    if ($regRows.Count -gt 0) {
+        try {
             $detail = New-Object System.Collections.Generic.List[string]
             $restricted = $false
-            foreach ($r in $reg) {
-                if (-not $r.Sddl) { $detail.Add($r.PSComputerName + ': nicht gesetzt'); continue }
+            foreach ($r in $regRows) {
+                if (-not $r.Sddl) { $detail.Add($r.Computer + ': nicht gesetzt'); continue }
                 $allowed = $false
                 $raw = New-Object System.Security.AccessControl.RawSecurityDescriptor($r.Sddl)
                 foreach ($a in $raw.DiscretionaryAcl) {
                     if ($a.AceType -eq 'AccessAllowed' -and $sidSet.ContainsKey($a.SecurityIdentifier.Value)) { $allowed = $true }
                 }
-                $detail.Add(('{0}: {1} (Exchange erlaubt={2}, AuditOnly={3})' -f $r.PSComputerName, $r.Sddl, $allowed, $r.AuditOnly))
+                $detail.Add(('{0}: {1} (Exchange erlaubt={2}, AuditOnly={3})' -f $r.Computer, $r.Sddl, $allowed, $r.AuditOnly))
                 if (-not $allowed -and $r.AuditOnly -ne 1) { $restricted = $true }
             }
-            if ($reg.Count -gt 0) { $s.SamRestricted = $restricted; $s.SamDetail = $detail -join ' | ' }
-            if ($reg.Count -lt @($Context.DomainControllers).Count) { $s.Errors.Add('RestrictRemoteSAM: nicht alle angegebenen DCs per Remoting erreichbar') }
+            $s.SamRestricted = $restricted; $s.SamDetail = $detail -join ' | '
         } catch { $s.Errors.Add('RestrictRemoteSAM: ' + $_.Exception.Message) }
     }
 
@@ -632,9 +774,14 @@ function Get-OabDiagState {
                 Sort-Object LastWriteTime -Descending | Select-Object -First 1 FullName, LastWriteTime
         }
         $newest = $null
-        if ($env:COMPUTERNAME -eq $Context.ServerName) { $newest = & $sb }
-        if ($env:COMPUTERNAME -ne $Context.ServerName) { $newest = Invoke-Command -ComputerName $Context.ServerName -ScriptBlock $sb -ErrorAction Stop }
-        $s.FilesFresh = $false; $s.FilesDetail = 'keine *.lzx gefunden'
+        $filesRead = $true
+        if ($onServer) { $newest = & $sb }
+        elseif ($AllowRemoteExchange) { $newest = Invoke-Command -ComputerName $Context.ServerName -ScriptBlock $sb -ErrorAction Stop }
+        else {
+            $filesRead = $false
+            $s.Errors.Add(('OAB-Dateien auf {0} nicht gelesen (Lauf nicht auf diesem Server, -AllowRemote nicht angegeben)' -f $Context.ServerName))
+        }
+        if ($filesRead) { $s.FilesFresh = $false; $s.FilesDetail = 'keine *.lzx gefunden' }
         if ($newest) {
             $s.FilesFresh  = ($newest.LastWriteTime -gt (Get-Date).AddHours(-[int](Get-OabDiagConfig).OabFileMaxAgeHours))
             $s.FilesDetail = 'neueste Datei: {0:dd.MM.yyyy HH:mm}' -f $newest.LastWriteTime
@@ -742,7 +889,7 @@ function Get-OabDiagRule {
            TS   = 'klist -li 0x3e7 auf dem generierenden Server; Bootzeit gegen whenChanged der Gruppen'
            Fix  = 'manuell: Neustart des generierenden Servers im Wartungsfenster (oder klist -li 0x3e7 purge + Dienstneustart)'
            Test = { param($s)
-               if ($null -eq $s.GroupChangedAfterBoot) { return New-OabDiagResult 'Ungeprüft' '' }
+               if ($null -eq $s.GroupChangedAfterBoot) { return New-OabDiagResult 'Ungeprüft' 'Bootzeit des generierenden Servers nicht gelesen' }
                $b = 'Boot {0:dd.MM. HH:mm}, letzte Gruppenänderung {1:dd.MM. HH:mm}' -f $s.LastBoot, $s.LastGroupChange
                if ($s.GroupChangedAfterBoot) { return New-OabDiagResult 'Verdacht' ($b + ' (Ticket-Purge nicht erkennbar)') }
                return New-OabDiagResult 'Ausgeschlossen' $b } }
@@ -755,7 +902,7 @@ function Get-OabDiagRule {
                if ($s.SamRestricted -and $s.Sam16965 -gt 0) { return New-OabDiagResult 'Bestätigt' ('{0} Ablehnungs-Events; {1}' -f $s.Sam16965, $s.SamDetail) }
                if ($s.SamRestricted) { return New-OabDiagResult 'Verdacht' ('Richtlinie schließt Exchange aus, keine Events im Zeitraum; ' + $s.SamDetail) }
                if ($s.Sam16965 -gt 0) { return New-OabDiagResult 'Verdacht' ('{0} Ablehnungs-Events auf DCs, Richtlinie nicht ausgewertet' -f $s.Sam16965) }
-               if ($null -eq $s.SamRestricted) { return New-OabDiagResult 'Ungeprüft' 'Registry der DCs nicht gelesen (kein DC angegeben, -SkipDcRegistry oder nicht erreichbar)' }
+               if ($null -eq $s.SamRestricted) { return New-OabDiagResult 'Ungeprüft' 'Registry der DCs nicht gelesen: auf einem DC Export-OabDiagLocalData ausführen und mit -LocalDataPath einlesen' }
                return New-OabDiagResult 'Ausgeschlossen' $s.SamDetail } }
 
         @{ Id = 'R12'; Bereich = 'Replikation'; Hypothese = 'ACL des Kontos ist nicht auf allen DCs identisch'; DependsOn = 'R04'
@@ -763,7 +910,7 @@ function Get-OabDiagRule {
            TS   = 'repadmin /showobjmeta * "<UserDn>"; repadmin /replsummary'
            Fix  = 'manuell: repadmin /syncall /AdeP, Replikationsfehler beheben'
            Test = { param($s)
-               if ($null -eq $s.AclConsistent) { return New-OabDiagResult 'Ungeprüft' 'Vergleich braucht mindestens zwei mit -DomainController angegebene DCs' }
+               if ($null -eq $s.AclConsistent) { return New-OabDiagResult 'Ungeprüft' 'Vergleich braucht die ACL von mindestens zwei DCs (Export-OabDiagLocalData -AccountDn auf zwei DCs, -LocalDataPath)' }
                if (-not $s.AclConsistent) { return New-OabDiagResult 'Bestätigt' $s.AclDetail }
                return New-OabDiagResult 'Ausgeschlossen' $s.AclDetail } }
 
@@ -810,7 +957,7 @@ function Get-OabDiagRule {
            TS   = 'Get-ChildItem "$env:ExchangeInstallPath\ClientAccess\OAB" -Recurse -File | sort LastWriteTime -Desc | select -First 5'
            Fix  = 'Invoke-OabDiagRegeneration (nach Behebung der Ursache)'
            Test = { param($s)
-               if ($null -eq $s.FilesFresh) { return New-OabDiagResult 'Ungeprüft' '' }
+               if ($null -eq $s.FilesFresh) { return New-OabDiagResult 'Ungeprüft' 'OAB-Dateien des generierenden Servers nicht gelesen' }
                if (-not $s.FilesFresh) { return New-OabDiagResult 'Bestätigt' $s.FilesDetail }
                return New-OabDiagResult 'Ausgeschlossen' $s.FilesDetail } }
 
@@ -848,21 +995,350 @@ function Get-OabDiagMatrix {
     return @($rows | Sort-Object Sort, Id | Select-Object Id, Bereich, Hypothese, Status, Befund, AbhaengigVon, Troubleshooting, Fix, Logs)
 }
 
+function Export-OabDiagLocalData {
+    <#
+    .SYNOPSIS
+        Collects the data of THIS computer locally and writes it to one JSON file for Invoke-OabDiagnostics -LocalDataPath.
+    .DESCRIPTION
+        Run it on the computer itself (a domain controller or the generating Exchange server). Nothing is read over
+        the network: event logs with an XML filter from the local event log service, on a DC also the registry value
+        RestrictRemoteSam and, with -AccountDn, the ACL of that account as this DC holds it.
+        The file contains computer name, event texts (first 400 characters), the registry value and the ACL in SDDL form.
+    .EXAMPLE
+        # on a domain controller
+        Import-Module .\OabDiag.psm1; Export-OabDiagLocalData -OutputPath C:\Temp\OabDiag -AccountDn 'CN=SM_...,CN=Users,DC=...'
+    .EXAMPLE
+        # on the generating Exchange server
+        Export-OabDiagLocalData -OutputPath C:\Temp\OabDiag
+    #>
+    [CmdletBinding()]
+    param(
+        [string]$OutputPath = (Join-Path $env:TEMP 'OabDiag'),
+        [int]$Hours = (Get-OabDiagConfig).EventHours,
+        [ValidateSet('Auto', 'DC', 'Exchange')][string]$Role = 'Auto',
+        # distinguished name of the arbitration account (DC only): adds the ACL of the account on this DC
+        [string]$AccountDn,
+        [switch]$IncludeSecurityLog
+    )
+    if ($Role -eq 'Auto') {
+        $Role = 'Exchange'
+        try { if ([int](Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop).DomainRole -ge 4) { $Role = 'DC' } } catch { }
+    }
+    if (-not (Test-Path $OutputPath)) { New-Item -ItemType Directory -Path $OutputPath -Force | Out-Null }
+    $start = (Get-Date).AddHours(-$Hours)
+    $defs = New-Object System.Collections.Generic.List[object]
+    foreach ($d in @(Get-OabDiagEventDefinition)) { if ($d.Role -eq $Role) { $defs.Add($d) } }
+    if ($IncludeSecurityLog -and $Role -eq 'Exchange') {
+        $defs.Add(@{ Role = 'Exchange'; Log = 'Security'; Ids = 4625; Provider = 'Security-Auditing'; Topic = 'Fehlgeschlagene Anmeldung' })
+    }
+    $byLog = @{}
+    foreach ($d in $defs) {
+        if (-not $byLog.ContainsKey($d.Log)) { $byLog[$d.Log] = New-Object System.Collections.Generic.List[object] }
+        $byLog[$d.Log].Add($d)
+    }
+    $logs   = New-Object System.Collections.Generic.List[object]
+    $events = New-Object System.Collections.Generic.List[object]
+    foreach ($log in $byLog.Keys) {
+        $idMap = @{}
+        foreach ($d in $byLog[$log]) { foreach ($id in $d.Ids) { $idMap[[int]$id] = $d } }
+        $ids = New-Object System.Collections.Generic.List[int]
+        foreach ($id in $idMap.Keys) { $ids.Add([int]$id) }
+        $res = Read-OabDiagEventLog -Log $log -Id $ids.ToArray() -Start $start
+        $n = 0
+        foreach ($e in $res.Events) {
+            $row = ConvertTo-OabDiagEventRow -Role $Role -Computer $env:COMPUTERNAME -Log $log -IdMap $idMap -Record $e
+            if (-not $row) { continue }
+            $n++
+            $events.Add([ordered]@{
+                Role = $row.Role; Computer = $row.Computer; Log = $row.Log; Id = $row.Id; Provider = $row.Provider; Topic = $row.Topic
+                Time = ([datetime]$row.Time).ToString('o'); OabGuid = $row.OabGuid; OabName = $row.OabName; Message = $row.Message
+            })
+        }
+        $logs.Add([ordered]@{ Log = $log; Read = $res.Read; Error = $res.Error; Count = $n })
+        Write-OabDiagLog ('lokal gelesen: {0} - {1} Events{2}' -f $log, $n, $(if ($res.Read) { '' } else { ' (nicht lesbar: ' + $res.Error + ')' }))
+    }
+
+    $samRead = $false; $samSddl = ''; $samAudit = $null; $aclSddl = ''; $aclError = ''
+    if ($Role -eq 'DC') {
+        try {
+            $v = Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa' -ErrorAction Stop
+            $samRead = $true
+            $p = $v.PSObject.Properties['RestrictRemoteSam'];              if ($p) { $samSddl = [string]$p.Value }
+            $p = $v.PSObject.Properties['RestrictRemoteSamAuditOnlyMode']; if ($p) { $samAudit = $p.Value }
+            Write-OabDiagLog 'lokal gelesen: Registry RestrictRemoteSam'
+        } catch { Write-OabDiagLog ('Registry nicht lesbar: ' + $_.Exception.Message) 'WARN' }
+        if ($AccountDn) {
+            try {
+                $aclSddl = (Get-OabDiagAclInfo -DistinguishedName $AccountDn -Server $env:COMPUTERNAME).Sddl
+                Write-OabDiagLog 'lokal gelesen: ACL des Kontos (LDAP an diesen DC)'
+            } catch { $aclError = $_.Exception.Message; Write-OabDiagLog ('ACL nicht lesbar: ' + $aclError) 'WARN' }
+        }
+    }
+
+    $data = [ordered]@{
+        Format = 'OabDiagLocalData/1'; Computer = $env:COMPUTERNAME; Role = $Role
+        Created = (Get-Date).ToString('o'); Hours = $Hours
+        Operator = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+        Logs = $logs.ToArray(); Events = $events.ToArray()
+        SamRead = $samRead; SamSddl = $samSddl; SamAuditOnly = $samAudit
+        AccountDn = [string]$AccountDn; AclSddl = $aclSddl; AclError = $aclError
+    }
+    $file = Join-Path $OutputPath ('OabDiag-Local-{0}-{1}.json' -f $env:COMPUTERNAME, (Get-Date -Format 'yyyyMMdd-HHmmss'))
+    Set-Content -Path $file -Value ($data | ConvertTo-Json -Depth 5) -Encoding UTF8 -ErrorAction Stop
+    Write-OabDiagLog ('Datei: {0}' -f $file)
+    return (Get-Item -Path $file)
+}
+
+function Import-OabDiagLocalData {
+    <#
+    .SYNOPSIS
+        Reads the files written by Export-OabDiagLocalData from a folder (newest file per computer and role).
+        Returns .Items and .Errors.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Path)
+    $items  = New-Object System.Collections.Generic.List[object]
+    $errors = New-Object System.Collections.Generic.List[string]
+    $seen   = @{}
+    $files = @(Get-ChildItem -Path $Path -Filter 'OabDiag-Local-*.json' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)
+    if ($files.Count -eq 0) { $errors.Add(('keine OabDiag-Local-*.json in {0}' -f $Path)) }
+    foreach ($file in $files) {
+        $j = $null
+        try { $j = Get-Content -Path $file.FullName -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop }
+        catch { $errors.Add(('{0}: {1}' -f $file.Name, $_.Exception.Message)); continue }
+        if ([string](Get-OabDiagField $j 'Format') -ne 'OabDiagLocalData/1') { $errors.Add(('{0}: unbekanntes Format' -f $file.Name)); continue }
+        $computer = [string](Get-OabDiagField $j 'Computer'); $role = [string](Get-OabDiagField $j 'Role')
+        $key = ($computer + '|' + $role).ToLower()
+        if ($seen.ContainsKey($key)) { continue }
+        $seen[$key] = $true
+        $logs = New-Object System.Collections.Generic.List[object]
+        foreach ($l in @(Get-OabDiagField $j 'Logs')) {
+            if ($null -eq $l) { continue }
+            $logs.Add([pscustomobject]@{ Log = [string](Get-OabDiagField $l 'Log'); Read = [bool](Get-OabDiagField $l 'Read'); Error = [string](Get-OabDiagField $l 'Error') })
+        }
+        $events = New-Object System.Collections.Generic.List[object]
+        foreach ($e in @(Get-OabDiagField $j 'Events')) {
+            if ($null -eq $e) { continue }
+            $t = Get-OabDiagField $e 'Time'
+            if ($t -isnot [datetime]) {
+                try { $t = [datetime]::Parse([string]$t, [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind) }
+                catch { $errors.Add(('{0}: Zeitangabe nicht lesbar ({1})' -f $file.Name, $t)); continue }
+            }
+            $events.Add([pscustomobject]@{
+                Role = $role; Computer = $computer; Log = [string](Get-OabDiagField $e 'Log'); Id = [int](Get-OabDiagField $e 'Id')
+                Provider = [string](Get-OabDiagField $e 'Provider'); Topic = [string](Get-OabDiagField $e 'Topic'); Time = $t.ToLocalTime()
+                OabGuid = [string](Get-OabDiagField $e 'OabGuid'); OabName = [string](Get-OabDiagField $e 'OabName'); Message = [string](Get-OabDiagField $e 'Message')
+            })
+        }
+        $items.Add([pscustomobject]@{
+            Computer = $computer; Role = $role; Created = [string](Get-OabDiagField $j 'Created'); Hours = Get-OabDiagField $j 'Hours'
+            Operator = [string](Get-OabDiagField $j 'Operator'); Logs = $logs.ToArray(); Events = $events.ToArray()
+            SamRead = [bool](Get-OabDiagField $j 'SamRead'); SamSddl = [string](Get-OabDiagField $j 'SamSddl'); SamAuditOnly = Get-OabDiagField $j 'SamAuditOnly'
+            AccountDn = [string](Get-OabDiagField $j 'AccountDn'); AclSddl = [string](Get-OabDiagField $j 'AclSddl'); File = $file.Name
+        })
+    }
+    return [pscustomobject]@{ Items = $items.ToArray(); Errors = $errors }
+}
+
+function Select-OabDiagItem {
+    <#
+    .SYNOPSIS
+        Multiple choice from a list of objects. Returns the chosen objects; nothing chosen returns nothing.
+    .DESCRIPTION
+        GridView: Out-GridView -PassThru. Menu: console list with arrow keys, space bar and Enter.
+        Number: numbered list and typed numbers. Auto tries them in this order.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][object[]]$Item,
+        [Parameter(Mandatory)][string]$Title,
+        [ValidateSet('Auto', 'GridView', 'Menu', 'Number')][string]$Mode = 'Auto'
+    )
+    if ($Item.Count -eq 0) { return }
+
+    if ($Mode -eq 'Auto' -or $Mode -eq 'GridView') {
+        $usable = ([Environment]::UserInteractive -and $Host.Name -ne 'ServerRemoteHost' -and (Get-Command Out-GridView -ErrorAction SilentlyContinue))
+        if ($usable) {
+            try { return @($Item | Out-GridView -Title $Title -PassThru) }
+            catch { Write-OabDiagLog ('Out-GridView nicht verfügbar: ' + $_.Exception.Message) 'WARN' }
+        }
+        elseif ($Mode -eq 'GridView') { Write-OabDiagLog 'Out-GridView in dieser Sitzung nicht verfügbar' 'WARN' }
+    }
+
+    # one text line per item: all properties in columns
+    $names = New-Object System.Collections.Generic.List[string]
+    foreach ($p in $Item[0].PSObject.Properties) { $names.Add($p.Name) }
+    $width = @{}
+    foreach ($n in $names) { $width[$n] = $n.Length }
+    foreach ($x in $Item) { foreach ($n in $names) { $len = ([string]$x.$n).Length; if ($len -gt $width[$n]) { $width[$n] = $len } } }
+    $head = New-Object System.Collections.Generic.List[string]
+    foreach ($n in $names) { $head.Add($n.PadRight($width[$n])) }
+    $label = New-Object System.Collections.Generic.List[string]
+    foreach ($x in $Item) {
+        $cells = New-Object System.Collections.Generic.List[string]
+        foreach ($n in $names) { $cells.Add(([string]$x.$n).PadRight($width[$n])) }
+        $label.Add(($cells -join '  '))
+    }
+    $header = $head -join '  '
+
+    $picked = $null
+    if ($Mode -ne 'Number') {
+        try { $picked = Select-OabDiagMenuIndex -Label $label.ToArray() -Header $header -Title $Title }
+        catch { Write-OabDiagLog ('Tastenmenü in dieser Sitzung nicht möglich, Auswahl über Nummern: ' + $_.Exception.Message) 'WARN'; $picked = $null }
+    }
+    if ($null -eq $picked) { $picked = Select-OabDiagNumberIndex -Label $label.ToArray() -Header $header -Title $Title }
+    foreach ($i in @($picked)) { if ($i -ge 0 -and $i -lt $Item.Count) { $Item[$i] } }
+}
+
+function Select-OabDiagMenuIndex {
+    # Console menu: arrow keys move, space bar toggles, Enter accepts, Esc returns no choice. Returns indices.
+    param([string[]]$Label, [string]$Header, [string]$Title)
+    $n = $Label.Count
+    $chosen = New-Object 'bool[]' $n
+    $pos = 0
+    $rows = [Math]::Max(5, [Console]::WindowHeight - 7)
+    if ($rows -gt $n) { $rows = $n }
+    $width = [Math]::Max(20, [Console]::WindowWidth - 1)
+    Write-Host $Title
+    Write-Host 'Pfeiltasten/Bild auf/ab: bewegen | Leertaste: an-/abwählen | Enter: übernehmen | Esc: keine Auswahl'
+    $line = '    ' + $Header
+    if ($line.Length -gt $width) { $line = $line.Substring(0, $width) }
+    Write-Host $line
+    for ($i = 0; $i -le $rows; $i++) { Write-Host '' }    # room for the rows and the status line
+    $top = [Console]::CursorTop - ($rows + 1)
+    $wasVisible = [Console]::CursorVisible
+    $done = $false; $cancel = $false
+    try {
+        [Console]::CursorVisible = $false
+        while (-not $done) {
+            $first = [int][Math]::Floor($pos / $rows) * $rows
+            [Console]::SetCursorPosition(0, $top)
+            for ($r = 0; $r -lt $rows; $r++) {
+                $i = $first + $r
+                $text = ''
+                if ($i -lt $n) {
+                    $mark = '[ ]'
+                    if ($chosen[$i]) { $mark = '[x]' }
+                    $text = '{0} {1}' -f $mark, $Label[$i]
+                }
+                if ($text.Length -gt $width) { $text = $text.Substring(0, $width) }
+                $text = $text.PadRight($width)
+                if ($i -eq $pos) { Write-Host $text -ForegroundColor Black -BackgroundColor Gray } else { Write-Host $text }
+            }
+            $count = 0
+            foreach ($c in $chosen) { if ($c) { $count++ } }
+            Write-Host (('{0} von {1} gewählt | Zeile {2}' -f $count, $n, ($pos + 1)).PadRight($width)) -NoNewline
+            $key = [Console]::ReadKey($true)
+            $name = [string]$key.Key
+            if ($name -eq 'UpArrow')   { if ($pos -gt 0) { $pos-- } }
+            if ($name -eq 'DownArrow') { if ($pos -lt $n - 1) { $pos++ } }
+            if ($name -eq 'PageUp')    { $pos = [Math]::Max(0, $pos - $rows) }
+            if ($name -eq 'PageDown')  { $pos = [Math]::Min($n - 1, $pos + $rows) }
+            if ($name -eq 'Home')      { $pos = 0 }
+            if ($name -eq 'End')       { $pos = $n - 1 }
+            if ($name -eq 'Spacebar')  { $chosen[$pos] = -not $chosen[$pos] }
+            if ($name -eq 'Enter')     { $done = $true }
+            if ($name -eq 'Escape')    { $done = $true; $cancel = $true }
+        }
+    }
+    finally { [Console]::CursorVisible = $wasVisible; Write-Host '' }
+    $result = New-Object System.Collections.Generic.List[int]
+    if (-not $cancel) { for ($i = 0; $i -lt $n; $i++) { if ($chosen[$i]) { $result.Add($i) } } }
+    # an empty choice is a valid answer: the caller gets an empty array, not $null
+    return , $result.ToArray()
+}
+
+function Select-OabDiagNumberIndex {
+    # Numbered list, choice typed as numbers and ranges (1,3,5-7). Empty input = no choice. Returns indices.
+    param([string[]]$Label, [string]$Header, [string]$Title)
+    Write-Host $Title
+    Write-Host ('      ' + $Header)
+    for ($i = 0; $i -lt $Label.Count; $i++) { Write-Host ('{0,4}  {1}' -f ($i + 1), $Label[$i]) }
+    $answer = Read-Host 'Nummern, z. B. 1,3,5-7 (leer = keine Auswahl)'
+    $result = New-Object System.Collections.Generic.List[int]
+    foreach ($part in ([string]$answer).Split(',')) {
+        $t = $part.Trim()
+        if ($t -match '^(\d+)\s*-\s*(\d+)$') {
+            $a = [int]$Matches[1]; $b = [int]$Matches[2]
+            if ($a -le $b) { foreach ($x in $a..$b) { if ($x -ge 1 -and $x -le $Label.Count -and -not $result.Contains($x - 1)) { $result.Add($x - 1) } } }
+        }
+        elseif ($t -match '^\d+$') {
+            $x = [int]$t
+            if ($x -ge 1 -and $x -le $Label.Count -and -not $result.Contains($x - 1)) { $result.Add($x - 1) }
+        }
+    }
+    return , $result.ToArray()
+}
+
+function Select-OabDiagDomainController {
+    <#
+    .SYNOPSIS
+        Lets the operator choose the domain controllers that may be queried over the network. Returns host names.
+    .DESCRIPTION
+        The list comes from one directory query (Get-ADDomainController -Filter *); the listed DCs are not contacted.
+        DCs the generating Exchange server currently uses and DCs of its AD site are marked and sorted to the top.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]$Context,
+        [ValidateSet('Auto', 'GridView', 'Menu', 'Number')][string]$Mode = 'Auto'
+    )
+    $used = @{}
+    foreach ($d in @($Context.ExchangeDcs)) { if ($d) { $used[([string]$d).ToLower()] = $true } }
+    $site = ''
+    try { $site = (([string](Get-ExchangeServer -Identity $Context.ServerName -ErrorAction Stop).Site) -split '/')[-1] } catch { }
+    $rows = New-Object System.Collections.Generic.List[object]
+    foreach ($dc in @(Get-ADDomainController -Filter * -ErrorAction Stop)) {
+        $hostName = [string]$dc.HostName
+        $usedMark = ''; $siteMark = ''
+        if ($used.ContainsKey($hostName.ToLower())) { $usedMark = 'ja' }
+        if ($site -and [string]$dc.Site -eq $site) { $siteMark = 'ja' }
+        $rows.Add([pscustomobject]@{
+            ExchangeNutzt = $usedMark; ExchangeStandort = $siteMark; HostName = $hostName; Standort = [string]$dc.Site
+            ReadOnly = [bool]$dc.IsReadOnly; GlobalCatalog = [bool]$dc.IsGlobalCatalog; Betriebssystem = [string]$dc.OperatingSystem
+        })
+    }
+    $sorted = @($rows | Sort-Object @{ Expression = 'ExchangeNutzt'; Descending = $true }, @{ Expression = 'ExchangeStandort'; Descending = $true }, Standort, HostName)
+    $title = 'Domain Controller für die Fernabfrage auswählen (Eventlogs per RPC, ACL per LDAP, Registry per WinRM). Ohne Auswahl wird kein DC abgefragt.'
+    $names = New-Object System.Collections.Generic.List[string]
+    foreach ($x in @(Select-OabDiagItem -Item $sorted -Title $title -Mode $Mode)) { if ($x) { $names.Add([string]$x.HostName) } }
+    return $names.ToArray()
+}
+
 function Invoke-OabDiagnostics {
     <#
     .SYNOPSIS
         Read-only end-to-end run: context -> events -> checks -> matrix. Writes CSV/JSON to OutputPath.
+    .DESCRIPTION
+        Local first. Run it on the generating Exchange server: its event logs, boot time and OAB files are then read
+        locally. Data of other computers comes from files written there with Export-OabDiagLocalData (-LocalDataPath).
+        Nothing is read from another computer unless asked for: -AllowRemote (generating server),
+        -DomainController or -SelectDomainController (domain controllers). The DCs of the domain are never queried
+        on their own. Every access of the run is listed on screen and in OabDiag-Access-*.csv.
     .EXAMPLE
         Invoke-OabDiagnostics -Hours 72 -OutputPath C:\Temp\OabDiag | Format-Table Id,Status,Hypothese,Befund -Wrap
+    .EXAMPLE
+        # with files that were written on two DCs and copied to C:\Temp\OabDiag\dc
+        Invoke-OabDiagnostics -OutputPath C:\Temp\OabDiag -LocalDataPath C:\Temp\OabDiag\dc
+    .EXAMPLE
+        # choose DCs for a remote query in a grid view; the plan is shown and must be confirmed
+        Invoke-OabDiagnostics -OutputPath C:\Temp\OabDiag -SelectDomainController
     #>
     [CmdletBinding()]
     param(
         [int]$Hours = (Get-OabDiagConfig).EventHours,
         [string]$OutputPath = (Join-Path $env:TEMP 'OabDiag'),
         [string]$Sid,
-        # Domain controllers that may be contacted (event logs, RestrictRemoteSAM registry, ACL comparison).
+        # folder with OabDiag-Local-*.json files written by Export-OabDiagLocalData on DCs or on the generating server
+        [string]$LocalDataPath,
+        # Domain controllers that may be queried over the network (event logs, RestrictRemoteSAM registry, ACL).
         # Default: none, or the list OabDiag.DomainControllers of ExDiag.config.psd1.
         [string[]]$DomainController = @(),
+        # choose the DCs for the remote query from a list; the plan is shown and must be confirmed
+        [switch]$SelectDomainController,
+        [ValidateSet('Auto', 'GridView', 'Menu', 'Number')][string]$SelectMode = 'Auto',
+        # read event logs, boot time and OAB files of the generating server over the network when this runs elsewhere
+        [switch]$AllowRemote,
         [switch]$IncludeSecurityLog,
         [switch]$SkipDcRegistry,
         [switch]$SkipAuthz
@@ -874,20 +1350,87 @@ function Invoke-OabDiagnostics {
     $ctx = Get-OabDiagContext -Sid $Sid -DomainController $DomainController
     if (-not $ctx.ServerName) { throw 'Keine OABGen-Arbitration-Mailbox gefunden.' }
     Write-OabDiagLog ('Generierender Server: {0}, Konto: {1}' -f $ctx.ServerName, $ctx.UserSam)
-    if (@($ctx.DomainControllers).Count -eq 0) {
-        Write-OabDiagLog ('Kein Domain Controller angegeben: DC-Eventlogs, RestrictRemoteSAM und ACL-Vergleich bleiben ungeprüft. Exchange nutzt derzeit: {0}' -f ($ctx.ExchangeDcs -join ', ')) 'WARN'
+    $onServer = Test-OabDiagIsLocal -ComputerName $ctx.ServerName
+
+    $localData = @()
+    if ($LocalDataPath) {
+        $imp = Import-OabDiagLocalData -Path $LocalDataPath
+        $localData = @($imp.Items)
+        foreach ($e in $imp.Errors) { Write-OabDiagLog ('Import: ' + $e) 'WARN' }
+        foreach ($ld in $localData) { Write-OabDiagLog ('Import: {0} ({1}), erzeugt {2} von {3}, Datei {4}' -f $ld.Computer, $ld.Role, $ld.Created, $ld.Operator, $ld.File) }
     }
-    else { Write-OabDiagLog ('Abgefragte Domain Controller: {0}' -f ($ctx.DomainControllers -join ', ')) }
+    $importedServer = $false; $importedDc = 0
+    foreach ($ld in $localData) {
+        if ($ld.Role -eq 'DC') { $importedDc++ }
+        if ($ld.Role -eq 'Exchange' -and $ld.Computer -ieq ($ctx.ServerName -split '\.')[0]) { $importedServer = $true }
+    }
+
+    if ($SelectDomainController) {
+        $chosen = @(Select-OabDiagDomainController -Context $ctx -Mode $SelectMode)
+        $all = New-Object System.Collections.Generic.List[string]
+        foreach ($d in @($ctx.DomainControllers) + $chosen) { if ($d -and -not $all.Contains([string]$d)) { $all.Add([string]$d) } }
+        $ctx.DomainControllers = $all.ToArray()
+    }
+
+    # --- what this run reads, from where and how ---
+    $dcLogs = New-Object System.Collections.Generic.List[string]
+    foreach ($d in @(Get-OabDiagEventDefinition)) { if ($d.Role -eq 'DC' -and -not $dcLogs.Contains([string]$d.Log)) { $dcLogs.Add([string]$d.Log) } }
+    $dcRemote = New-Object System.Collections.Generic.List[string]
+    $dcRemote.Add('Eventlogs ' + ($dcLogs -join ', ') + ' (RPC)')
+    $dcRemote.Add('ACL des Kontos ' + $ctx.UserSam + ' (LDAP)')
+    if (-not $SkipDcRegistry) { $dcRemote.Add('Registry RestrictRemoteSam (WinRM)') }
+
+    if (@($ctx.DomainControllers).Count -gt 0) {
+        Write-Host ''
+        Write-Host ('Fernabfrage von Domain Controllern, Quelle {0} als {1}, nur lesend:' -f $env:COMPUTERNAME, [System.Security.Principal.WindowsIdentity]::GetCurrent().Name)
+        foreach ($dc in $ctx.DomainControllers) { Write-Host ('  {0}: {1}' -f $dc, ($dcRemote -join '; ')) }
+        if ($SelectDomainController) {
+            $answer = Read-Host 'Diese Domain Controller jetzt abfragen? (J/N)'
+            if ([string]$answer -notmatch '^[JjYy]') {
+                Write-OabDiagLog 'Fernabfrage der Domain Controller abgelehnt, kein DC wird abgefragt' 'WARN'
+                $ctx.DomainControllers = @()
+            }
+        }
+    }
+
+    $plan = New-Object System.Collections.Generic.List[object]
+    $serverAccess = 'keiner'; $serverWhat = 'Eventlogs, Bootzeit, OAB-Dateien bleiben ungeprüft'
+    if ($importedServer) { $serverAccess = 'Import'; $serverWhat = 'Eventlogs aus Datei; Bootzeit und OAB-Dateien bleiben ungeprüft' }
+    if ($AllowRemote)    { $serverAccess = 'remote'; $serverWhat = 'Eventlogs (RPC), Bootzeit (WinRM/CIM), OAB-Dateien (WinRM)' }
+    if ($importedServer -and $AllowRemote) { $serverWhat = 'Eventlogs aus Datei; Bootzeit (WinRM/CIM), OAB-Dateien (WinRM)' }
+    if ($onServer)       { $serverAccess = 'lokal';  $serverWhat = 'Eventlogs (XML-Filter), Bootzeit, OAB-Dateien' }
+    $plan.Add([pscustomobject]@{ Computer = $ctx.ServerName; Rolle = 'Exchange (generierend)'; Zugriff = $serverAccess; Was = $serverWhat })
+    foreach ($ld in $localData) {
+        if ($ld.Role -ne 'DC') { continue }
+        $plan.Add([pscustomobject]@{ Computer = $ld.Computer; Rolle = 'DC'; Zugriff = 'Import'; Was = ('Datei {0}: Eventlogs, Registry, ACL soweit enthalten' -f $ld.File) })
+    }
+    foreach ($dc in @($ctx.DomainControllers)) {
+        $plan.Add([pscustomobject]@{ Computer = $dc; Rolle = 'DC'; Zugriff = 'remote'; Was = ($dcRemote -join '; ') })
+    }
+    $plan.Add([pscustomobject]@{ Computer = 'Standard-DC dieser Sitzung'; Rolle = 'AD'; Zugriff = 'LDAP'; Was = 'Konto, Gruppen, ACLs lesen (AD-Modul, Exchange-Cmdlets)' })
+    Write-Host ''
+    Write-Host 'Zugriffe dieses Laufs:'
+    ($plan | Format-Table -AutoSize -Wrap | Out-String).TrimEnd() | Write-Host
+    Write-Host ''
+    $plan | Export-Csv -Path (Join-Path $OutputPath "OabDiag-Access-$stamp.csv") -Delimiter ';' -Encoding UTF8 -NoTypeInformation
+
+    if (-not $onServer -and -not $AllowRemote) {
+        Write-OabDiagLog ('Der Lauf findet nicht auf dem generierenden Server {0} statt; von dort wird nichts über das Netz gelesen. Am besten dort ausführen. Sonst dort "Export-OabDiagLocalData" ausführen und den Ordner mit -LocalDataPath angeben, oder -AllowRemote.' -f $ctx.ServerName) 'WARN'
+    }
+    if (@($ctx.DomainControllers).Count -eq 0 -and $importedDc -eq 0) {
+        Write-OabDiagLog ('Keine DC-Daten: Remote SAM, ACL-Vergleich und DC-Events bleiben ungeprüft. Für DC-Daten auf einem DC ausführen lassen: Export-OabDiagLocalData -AccountDn "{0}" und die Datei mit -LocalDataPath einlesen. Exchange nutzt derzeit: {1}' -f $ctx.UserDn, ($ctx.ExchangeDcs -join ', ')) 'WARN'
+    }
 
     Write-OabDiagLog ('Events der letzten {0} Stunden einsammeln' -f $Hours)
-    $ev = Get-OabDiagEvents -ExchangeServer $ctx.ServerName -DomainController $ctx.DomainControllers -Hours $Hours -IncludeSecurityLog:$IncludeSecurityLog
+    $ev = Get-OabDiagEvents -ExchangeServer $ctx.ServerName -DomainController $ctx.DomainControllers -Hours $Hours -IncludeSecurityLog:$IncludeSecurityLog -AllowRemoteExchange:$AllowRemote -LocalData $localData
 
     Write-OabDiagLog 'Prüfungen ausführen'
-    $state = Get-OabDiagState -Context $ctx -EventData $ev -SkipDcRegistry:$SkipDcRegistry -SkipAuthz:$SkipAuthz
+    $state = Get-OabDiagState -Context $ctx -EventData $ev -SkipDcRegistry:$SkipDcRegistry -SkipAuthz:$SkipAuthz -AllowRemoteExchange:$AllowRemote -LocalData $localData
 
     $matrix = Get-OabDiagMatrix -State $state
     $matrix | Export-Csv -Path (Join-Path $OutputPath "OabDiag-Matrix-$stamp.csv") -Delimiter ';' -Encoding UTF8 -NoTypeInformation
     $ev.Events | Sort-Object Time | Export-Csv -Path (Join-Path $OutputPath "OabDiag-Events-$stamp.csv") -Delimiter ';' -Encoding UTF8 -NoTypeInformation
+    @($ev.Access) | Export-Csv -Path (Join-Path $OutputPath "OabDiag-EventSources-$stamp.csv") -Delimiter ';' -Encoding UTF8 -NoTypeInformation
     $state | ConvertTo-Json -Depth 4 | Set-Content -Path (Join-Path $OutputPath "OabDiag-State-$stamp.json") -Encoding UTF8
 
     foreach ($e in $state.Errors) { Write-OabDiagLog $e 'WARN' }
@@ -1049,7 +1592,9 @@ function Invoke-OabDiagRegeneration {
     while ((Get-Date) -lt $deadline) {
         Start-Sleep -Seconds 30
         $hits = @()
-        try { $hits = @(Get-WinEvent -ComputerName $ExchangeServer -FilterHashtable @{ LogName = 'Application'; Id = 17002, 17004; StartTime = $start } -ErrorAction Stop) } catch { }
+        $readParams = @{ Log = 'Application'; Id = @(17002, 17004); Start = $start }
+        if (-not (Test-OabDiagIsLocal -ComputerName $ExchangeServer)) { $readParams.ComputerName = $ExchangeServer }
+        $hits = @((Read-OabDiagEventLog @readParams).Events)
         if ($hits.Count -gt 0) {
             $hit = $hits[0]
             return [pscustomobject]@{ Result = $text[[int]$hit.Id]; EventId = $hit.Id; Time = $hit.TimeCreated; Waited = ((Get-Date) - $start) }
@@ -1061,5 +1606,6 @@ function Invoke-OabDiagRegeneration {
 #endregion
 
 Export-ModuleMember -Function Invoke-OabDiagnostics, Get-OabDiagContext, Get-OabDiagEvents, Get-OabDiagState, Get-OabDiagMatrix,
+    Export-OabDiagLocalData, Import-OabDiagLocalData, Select-OabDiagDomainController, Select-OabDiagItem,
     Test-OabDiagAuthz, Enable-OabDiagInheritance, Add-OabDiagTokenGroupsAce, Restore-OabDiagAcl, Add-OabDiagWaagMember,
     Set-OabDiagWebDistribution, Invoke-OabDiagRegeneration

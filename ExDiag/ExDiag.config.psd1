@@ -61,10 +61,10 @@
         # Alter der neuesten OAB-Datei in Stunden, ab dem R17 „veraltet" meldet
         OabFileMaxAgeHours = 24
 
-        # Domain Controller, die die OAB-Eingrenzung abfragen darf (Eventlogs System und NTLM/Operational,
-        # Registry RestrictRemoteSam per WinRM, ACL-Vergleich per LDAP). Leer = kein DC wird abgefragt, die
-        # betroffenen Zeilen der Matrix bleiben „Ungeprüft". Der Parameter -DomainController hat Vorrang.
-        # Die DCs der Domäne werden nie selbst ermittelt und abgefragt.
+        # Ausnahme Fernabfrage: Domain Controller, die die OAB-Eingrenzung über das Netz abfragen darf (Eventlogs
+        # System und NTLM/Operational per RPC, Registry RestrictRemoteSam per WinRM, ACL per LDAP). Leer = kein DC
+        # wird abgefragt. Vorgesehen ist der lokale Weg: auf dem DC Export-OabDiagLocalData ausführen und die Datei
+        # mit -LocalDataPath einlesen. Die DCs der Domäne werden nie selbst ermittelt und abgefragt.
         DomainControllers = @()
 
         # Events: Role = Exchange (generierender Server) oder DC, Provider = Muster im Providernamen
