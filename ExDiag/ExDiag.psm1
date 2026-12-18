@@ -289,7 +289,9 @@ function Get-ExDiagEndpoint {
             ExternalAuth = [string](Read-ExDiagProp $i 'ExternalClientAuthenticationMethod')
             ExtendedProtection = [string](Read-ExDiagProp $i 'ExtendedProtectionTokenChecking')
             Basic = $null; Windows = $null; Forms = $null; OAuth = $null; Adfs = $null
-            Extra = 'SSLOffloading={0}; InternalRequireSsl={1}; ExternalRequireSsl={2}' -f (Read-ExDiagProp $i 'SSLOffloading'), (Read-ExDiagProp $i 'InternalClientsRequireSsl'), (Read-ExDiagProp $i 'ExternalClientsRequireSsl')
+            # in parentheses: Windows PowerShell 5.1 does not accept the comma operator in a hashtable
+            # literal that is itself a method argument
+            Extra = ('SSLOffloading={0}; InternalRequireSsl={1}; ExternalRequireSsl={2}' -f (Read-ExDiagProp $i 'SSLOffloading'), (Read-ExDiagProp $i 'InternalClientsRequireSsl'), (Read-ExDiagProp $i 'ExternalClientsRequireSsl'))
         })
     }
 
