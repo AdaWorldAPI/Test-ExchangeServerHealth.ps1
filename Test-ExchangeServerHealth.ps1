@@ -128,6 +128,11 @@ V1.19, 18/12/2026 - Review fixes: failed or empty checks report Warn/Unknown ins
                     failures count as alerts; certificate expiry decided on the timestamp; database discovery
                     errors are reported; remote sessions are cleaned up; the HTML file is written only with
                     -ReportMode or -ReportFile; report values are HTML-encoded.
+V1.20, 18/12/2026 - Second review: DAG, DAG database and database copy discovery errors are alerts; empty
+                    service health and queue results are alerts; MAPI test errors are caught per database;
+                    replication checks without a result are Unknown and alert; all report cells are
+                    HTML-encoded; -Server/-ServerList no longer read the organization inventory when the
+                    shell is Exchange 2013 or later.
 #>
 
 #requires -version 2
@@ -178,6 +183,8 @@ $ip = $null
 [array]$dags = @()                                          #Array for DAG health check
 [array]$dagdatabases = @()                                  #Array for DAG databases
 [int]$replqueuewarning = 8                                  #Threshold to consider a replication queue unhealthy
+[bool]$dagdiscoveryfailed = $false                          #Set when the DAGs could not be retrieved
+[array]$replicationchecksallowednull = @()                  #Test-ReplicationHealth check names that may return no result without an alert
 [int]$certwarndays = 60                                     #Days before certificate expiry that count as a warning (Exchange 2016 and later)
 $authcertthumbprint = $null                                 #Thumbprint of the OAuth certificate, read once (Exchange 2016 and later)
 $dagreportbody = $null
@@ -317,8 +324,9 @@ Function New-DAGMemberHTMLTableCell()
     switch ($($line."$lineitem"))
     {
         $null { $htmltablecell = "<td>n/a</td>" }
-        "Passed" { $htmltablecell = "<td class=""pass"">$($line."$lineitem")</td>" }
-        default { $htmltablecell = "<td class=""warn"">$($line."$lineitem")</td>" }
+        "n/a" { $htmltablecell = "<td>n/a</td>" }
+        "Passed" { $htmltablecell = "<td class=""pass"">$(ConvertTo-HtmlText ($line."$lineitem"))</td>" }
+        default { $htmltablecell = "<td class=""warn"">$(ConvertTo-HtmlText ($line."$lineitem"))</td>" }
     }
     
     return $htmltablecell
@@ -333,15 +341,15 @@ Function New-ServerHealthHTMLTableCell()
     
     switch ($($reportline."$lineitem"))
     {
-        $success {$htmltablecell = "<td class=""pass"">$($reportline."$lineitem")</td>"}
-        "Success" {$htmltablecell = "<td class=""pass"">$($reportline."$lineitem")</td>"}
-        "Pass" {$htmltablecell = "<td class=""pass"">$($reportline."$lineitem")</td>"}
-        "Warn" {$htmltablecell = "<td class=""warn"">$($reportline."$lineitem")</td>"}
-        "Access Denied" {$htmltablecell = "<td class=""warn"">$($reportline."$lineitem")</td>"}
-        "Fail" {$htmltablecell = "<td class=""fail"">$($reportline."$lineitem")</td>"}
-        "Could not test service health. " {$htmltablecell = "<td class=""warn"">$($reportline."$lineitem")</td>"}
-        "Unknown" {$htmltablecell = "<td class=""warn"">$($reportline."$lineitem")</td>"}
-        default {$htmltablecell = "<td>$($reportline."$lineitem")</td>"}
+        $success {$htmltablecell = "<td class=""pass"">$(ConvertTo-HtmlText ($reportline."$lineitem"))</td>"}
+        "Success" {$htmltablecell = "<td class=""pass"">$(ConvertTo-HtmlText ($reportline."$lineitem"))</td>"}
+        "Pass" {$htmltablecell = "<td class=""pass"">$(ConvertTo-HtmlText ($reportline."$lineitem"))</td>"}
+        "Warn" {$htmltablecell = "<td class=""warn"">$(ConvertTo-HtmlText ($reportline."$lineitem"))</td>"}
+        "Access Denied" {$htmltablecell = "<td class=""warn"">$(ConvertTo-HtmlText ($reportline."$lineitem"))</td>"}
+        "Fail" {$htmltablecell = "<td class=""fail"">$(ConvertTo-HtmlText ($reportline."$lineitem"))</td>"}
+        "Could not test service health. " {$htmltablecell = "<td class=""warn"">$(ConvertTo-HtmlText ($reportline."$lineitem"))</td>"}
+        "Unknown" {$htmltablecell = "<td class=""warn"">$(ConvertTo-HtmlText ($reportline."$lineitem"))</td>"}
+        default {$htmltablecell = "<td>$(ConvertTo-HtmlText ($reportline."$lineitem"))</td>"}
     }
     
     return $htmltablecell
@@ -851,10 +859,18 @@ else
 }
 
 ### Check if any Exchange 2013 or later servers exist.
-### With -Server or -ServerList the organization inventory is not loaded above, so it is read here.
-### Otherwise the mail flow test would take a different path than in a full run.
+### With -Server or -ServerList the organization inventory is not loaded above. A shell that has
+### Get-HealthReport is Exchange 2013 or later, which answers the question without any query; only an
+### older shell reads the inventory here. Either way the mail flow test takes the same path as in a full run.
 $allexchangeservers = $GetExchangeServerResults
-if (!$allexchangeservers) { $allexchangeservers = @(Get-ExchangeServer) }
+if (!$allexchangeservers -and (Get-Command Get-HealthReport -ErrorAction SilentlyContinue))
+{
+    [bool]$HasE15 = $true
+}
+elseif (!$allexchangeservers)
+{
+    $allexchangeservers = @(Get-ExchangeServer)
+}
 if ($allexchangeservers | Where-Object {$_.AdminDisplayVersion -like "Version 15.*"})
 {
     [bool]$HasE15 = $true
@@ -1098,10 +1114,12 @@ foreach ($server in $exchangeservers)
                         if ($Log) {Write-Logfile $string35}
                         $servicehealth = @()
                         $e15casservicehealth = @()
+                        $servicehealtherror = $false
                         try {
                             $servicehealth = @(Test-ServiceHealth $server -ErrorAction Stop)
                         }
                         catch {
+                            $servicehealtherror = $true
                             #Workaround for Test-ServiceHealth problem with CAS-only Exchange 2013 servers
                             #More info: http://exchangeserverpro.com/exchange-2013-test-servicehealth-error/
                             if ($_.Exception.Message -like "*There are no Microsoft Exchange 2007 server roles installed*")
@@ -1119,6 +1137,18 @@ foreach ($server in $exchangeservers)
                                 $serverObj | Add-Member NoteProperty -Name "Mailbox Server Role Services" -Value $string4 -Force
                                 $serverObj | Add-Member NoteProperty -Name "Unified Messaging Server Role Services" -Value $string4 -Force
                             }
+                        }
+
+                        #No error but also no result: the services were not tested
+                        if (!$servicehealtherror -and $servicehealth.Count -eq 0)
+                        {
+                            $serversummary += "$server - $string4"
+                            Write-Host -ForegroundColor $warn $string4
+                            if ($Log) {Write-Logfile "$string4 (no result returned)"}
+                            $serverObj | Add-Member NoteProperty -Name "Client Access Server Role Services" -Value $string4 -Force
+                            $serverObj | Add-Member NoteProperty -Name "Hub Transport Server Role Services" -Value $string4 -Force
+                            $serverObj | Add-Member NoteProperty -Name "Mailbox Server Role Services" -Value $string4 -Force
+                            $serverObj | Add-Member NoteProperty -Name "Unified Messaging Server Role Services" -Value $string4 -Force
                         }
                             
                         if ($servicehealth)
@@ -1177,12 +1207,14 @@ foreach ($server in $exchangeservers)
                     if ($IsHub)
                     {
                         $q = $null
+                        $qerror = $false
                         if ($Log) {Write-Logfile $string36}
                         Write-Host "Total Queue: " -NoNewline; 
                         try {
                             $q = Get-Queue -server $server -ErrorAction Stop | Where-Object {$_.DeliveryType -ne "ShadowRedundancy"}
                         }
                         catch {
+                            $qerror = $true
                             $serversummary += "$server - $string6"
                             Write-Host -ForegroundColor $warn $string6
                             Write-Warning $_.Exception.Message
@@ -1216,6 +1248,13 @@ foreach ($server in $exchangeservers)
                         }
                         else
                         {
+                            #A transport server always has queues: no result means the check did not work
+                            if (!$qerror)
+                            {
+                                $serversummary += "$server - Transport queue could not be determined"
+                                Write-Host -ForegroundColor $warn "Unknown"
+                                if ($Log) {Write-Logfile "Transport queue could not be determined (no result returned)"}
+                            }
                             $serverObj | Add-Member NoteProperty -Name "Transport Queue" -Value "Unknown" -Force
                         }
                     }
@@ -1345,8 +1384,22 @@ foreach ($server in $exchangeservers)
                             Write-Host "MAPI connectivity: " -NoNewline;
                             foreach ($db in $mbdbs)
                             {
-                                $mapistatus = Test-MapiConnectivity -Database $db.Identity -PerConnectionTimeout $mapitimeout
-                                if ($mapistatus.Result.Value -eq $null)
+                                $mapistatus = $null
+                                try
+                                {
+                                    $mapistatus = Test-MapiConnectivity -Database $db.Identity -PerConnectionTimeout $mapitimeout -ErrorAction Stop
+                                }
+                                catch
+                                {
+                                    #One failing database must not end the test for the others
+                                    Write-Warning $_.Exception.Message
+                                    if ($Log) {Write-Logfile "$($db.Name): $($_.Exception.Message)"}
+                                }
+                                if ($mapistatus -eq $null)
+                                {
+                                    $mapiresult = "Fail"
+                                }
+                                elseif ($mapistatus.Result.Value -eq $null)
                                 {
                                     $mapiresult = $mapistatus.Result
                                 }
@@ -1360,6 +1413,9 @@ foreach ($server in $exchangeservers)
                                     $alertdbs += $db.name
                                 }
                             }
+
+                            #The column shows the last database otherwise; any failed database makes the test fail
+                            if ($alertdbs.count -gt 0) { $mapiresult = "Fail" }
 
                             $serverObj | Add-Member NoteProperty -Name "MAPI Test" -Value  $mapiresult -Force
                             if ($Log) {Write-Logfile "$string45  $mapiresult"}
@@ -1530,7 +1586,19 @@ if (!($NoDAG))
     Write-Verbose "Retrieving Database Availability Groups"
 
     #Get all DAGs
-    $tmpdags = @(Get-DatabaseAvailabilityGroup)
+    try
+    {
+        $tmpdags = @(Get-DatabaseAvailabilityGroup -ErrorAction Stop)
+    }
+    catch
+    {
+        #"No DAGs found" must not be the answer to a failed query
+        $tmpdags = @()
+        $dagdiscoveryfailed = $true
+        $dagsummary += "Database availability groups could not be retrieved"
+        Write-Warning $_.Exception.Message
+        if ($Log) {Write-Logfile $_.Exception.Message}
+    }
     $tmpstring = "$($tmpdags.count) DAGs found"
     Write-Verbose $tmpstring
     if ($Log) {Write-Logfile $tmpstring}
@@ -1583,13 +1651,23 @@ if ($($dags.count) -gt 0)
         if ($Log) {Write-Logfile $tmpstring}
         
         #Get all databases in the DAG
-        if ($HasE15)
+        try
         {
-            $tmpdatabases = @(Get-MailboxDatabase -Status -IncludePreExchange2013 | Where-Object {$_.Recovery -ne $true -and $_.MasterServerOrAvailabilityGroup -eq $dag.Name} | Sort-Object Name)
+            if ($HasE15)
+            {
+                $tmpdatabases = @(Get-MailboxDatabase -Status -IncludePreExchange2013 -ErrorAction Stop | Where-Object {$_.Recovery -ne $true -and $_.MasterServerOrAvailabilityGroup -eq $dag.Name} | Sort-Object Name)
+            }
+            else
+            {
+                $tmpdatabases = @(Get-MailboxDatabase -Status -ErrorAction Stop | Where-Object {$_.Recovery -ne $true -and $_.MasterServerOrAvailabilityGroup -eq $dag.Name} | Sort-Object Name)
+            }
         }
-        else
+        catch
         {
-            $tmpdatabases = @(Get-MailboxDatabase -Status | Where-Object {$_.Recovery -ne $true -and $_.MasterServerOrAvailabilityGroup -eq $dag.Name} | Sort-Object Name)
+            $tmpdatabases = @()
+            $dagsummary += "$($dag.Name) - Databases could not be retrieved"
+            Write-Warning $_.Exception.Message
+            if ($Log) {Write-Logfile $_.Exception.Message}
         }
 
         foreach ($tmpdatabase in $tmpdatabases)
@@ -1644,7 +1722,21 @@ if ($($dags.count) -gt 0)
                             }
             $databaseObj = New-Object PSObject -Property $objectHash
 
-            $dbcopystatus = @($database | Get-MailboxDatabaseCopyStatus)
+            try
+            {
+                $dbcopystatus = @($database | Get-MailboxDatabaseCopyStatus -ErrorAction Stop)
+            }
+            catch
+            {
+                $dbcopystatus = @()
+                Write-Warning $_.Exception.Message
+                if ($Log) {Write-Logfile $_.Exception.Message}
+            }
+            #A DAG database always has at least one copy: none means the status was not read
+            if ($dbcopystatus.Count -eq 0)
+            {
+                $dagsummary += "$($database.Name) - Database copy status could not be retrieved"
+            }
             $tmpstring = "$database has $($dbcopystatus.Count) copies"
             Write-Verbose $tmpstring
             if ($Log) {Write-Logfile $tmpstring}
@@ -1875,7 +1967,10 @@ if ($($dags.count) -gt 0)
             {
                 if ($($healthitem.Result) -eq $null)
                 {
-                    $healthitemresult = "n/a"
+                    #A returned check without a result was not evaluated. Check names listed in
+                    #$replicationchecksallowednull are shown as n/a and do not alert.
+                    $healthitemresult = "Unknown"
+                    if ($replicationchecksallowednull -contains "$($healthitem.Check)") { $healthitemresult = "n/a" }
                 }
                 else
                 {
@@ -1886,7 +1981,7 @@ if ($($dags.count) -gt 0)
                 if ($Log) {Write-Logfile $tmpstring}
                 $memberObj | Add-Member NoteProperty -Name $($healthitem.Check) -Value $healthitemresult -Force
                 #Every check that did not pass is an alert (shown in the summary, counted by -AlertsOnly)
-                if ($healthitem.Result -ne $null -and "$healthitemresult" -ne "Passed")
+                if ("$healthitemresult" -ne "Passed" -and "$healthitemresult" -ne "n/a")
                 {
                     $dagsummary += "$($dagmember.Name) - Replication health check $($healthitem.Check) is $healthitemresult"
                 }
@@ -1925,59 +2020,59 @@ if ($($dags.count) -gt 0)
             foreach ($line in $dagdatabaseSummary)
             {
                 $htmltablerow = "<tr>"
-                $htmltablerow += "<td><strong>$($line.Database)</strong></td>"
+                $htmltablerow += "<td><strong>$(ConvertTo-HtmlText ($line.Database))</strong></td>"
                 
                 #Warn if mounted server is still unknown
                 switch ($($line."Mounted on"))
                 {
                     "Unknown" {
-                        $htmltablerow += "<td class=""warn"">$($line."Mounted on")</td>"
+                        $htmltablerow += "<td class=""warn"">$(ConvertTo-HtmlText ($line."Mounted on"))</td>"
                         $dagsummary += "$($line.Database) - $string61"
                         }
-                    default { $htmltablerow += "<td>$($line."Mounted on")</td>" }
+                    default { $htmltablerow += "<td>$(ConvertTo-HtmlText ($line."Mounted on"))</td>" }
                 }
                 
                 #Warn if DB is mounted on a server that is not Activation Preference 1
                 if ($($line.Preference) -gt 1)
                 {
-                    $htmltablerow += "<td class=""warn"">$($line.Preference)</td>"
+                    $htmltablerow += "<td class=""warn"">$(ConvertTo-HtmlText ($line.Preference))</td>"
                     $dagsummary += "$($line.Database) - $string62 $($line.Preference)"
                 }
                 else
                 {
-                    $htmltablerow += "<td class=""pass"">$($line.Preference)</td>"
+                    $htmltablerow += "<td class=""pass"">$(ConvertTo-HtmlText ($line.Preference))</td>"
                 }
                 
-                $htmltablerow += "<td>$($line."Total Copies")</td>"
+                $htmltablerow += "<td>$(ConvertTo-HtmlText ($line."Total Copies"))</td>"
                 
                 #Show as info if health copies is 1 but total copies also 1,
                 #Warn if healthy copies is 1, Fail if 0
                 switch ($($line."Healthy Copies"))
                 {    
-                    0 {$htmltablerow += "<td class=""fail"">$($line."Healthy Copies")</td>"}
+                    0 {$htmltablerow += "<td class=""fail"">$(ConvertTo-HtmlText ($line."Healthy Copies"))</td>"}
                     1 {
                         if ($($line."Total Copies") -eq $($line."Healthy Copies"))
                         {
-                            $htmltablerow += "<td class=""info"">$($line."Healthy Copies")</td>"
+                            $htmltablerow += "<td class=""info"">$(ConvertTo-HtmlText ($line."Healthy Copies"))</td>"
                         }
                         else
                         {
-                            $htmltablerow += "<td class=""warn"">$($line."Healthy Copies")</td>"
+                            $htmltablerow += "<td class=""warn"">$(ConvertTo-HtmlText ($line."Healthy Copies"))</td>"
                         }
                       }
-                    default {$htmltablerow += "<td class=""pass"">$($line."Healthy Copies")</td>"}
+                    default {$htmltablerow += "<td class=""pass"">$(ConvertTo-HtmlText ($line."Healthy Copies"))</td>"}
                 }
 
                 #Warn if unhealthy copies is 1, fail if more than 1
                 switch ($($line."Unhealthy Copies"))
                 {
-                    0 {    $htmltablerow += "<td class=""pass"">$($line."Unhealthy Copies")</td>" }
+                    0 {    $htmltablerow += "<td class=""pass"">$(ConvertTo-HtmlText ($line."Unhealthy Copies"))</td>" }
                     1 {
-                        $htmltablerow += "<td class=""warn"">$($line."Unhealthy Copies")</td>"
+                        $htmltablerow += "<td class=""warn"">$(ConvertTo-HtmlText ($line."Unhealthy Copies"))</td>"
                         $dagsummary += "$($line.Database) - $string63 $($line."Unhealthy Copies") $string65 $($line."Total Copies") $string66"
                         }
                     default {
-                        $htmltablerow += "<td class=""fail"">$($line."Unhealthy Copies")</td>"
+                        $htmltablerow += "<td class=""fail"">$(ConvertTo-HtmlText ($line."Unhealthy Copies"))</td>"
                         $dagsummary += "$($line.Database) - $string63 $($line."Unhealthy Copies") $string65 $($line."Total Copies") $string66"
                         }
                 }
@@ -1986,15 +2081,15 @@ if ($($dags.count) -gt 0)
                 #Fail if no healthy queues
                 if ($($line."Total Copies") -eq ($($line."Healthy Queues") + $($line."Lagged Queues")))
                 {
-                    $htmltablerow += "<td class=""pass"">$($line."Healthy Queues")</td>"
+                    $htmltablerow += "<td class=""pass"">$(ConvertTo-HtmlText ($line."Healthy Queues"))</td>"
                 }
                 else
                 {
                     $dagsummary += "$($line.Database) - $string64 $($line."Healthy Queues") $string65 $($line."Total Copies") $string66"
                     switch ($($line."Healthy Queues"))
                     {
-                        0 {    $htmltablerow += "<td class=""fail"">$($line."Healthy Queues")</td>" }
-                        default { $htmltablerow += "<td class=""warn"">$($line."Healthy Queues")</td>" }
+                        0 {    $htmltablerow += "<td class=""fail"">$(ConvertTo-HtmlText ($line."Healthy Queues"))</td>" }
+                        default { $htmltablerow += "<td class=""warn"">$(ConvertTo-HtmlText ($line."Healthy Queues"))</td>" }
                     }
                 }
                 
@@ -2002,22 +2097,22 @@ if ($($dags.count) -gt 0)
                 #Warn if more than one unhealthy queue
                 if ($($line."Total Copies") -eq $($line."Unhealthy Queues"))
                 {
-                    $htmltablerow += "<td class=""fail"">$($line."Unhealthy Queues")</td>"
+                    $htmltablerow += "<td class=""fail"">$(ConvertTo-HtmlText ($line."Unhealthy Queues"))</td>"
                 }
                 else
                 {
                     switch ($($line."Unhealthy Queues"))
                     {
-                        0 { $htmltablerow += "<td class=""pass"">$($line."Unhealthy Queues")</td>" }
-                        default { $htmltablerow += "<td class=""warn"">$($line."Unhealthy Queues")</td>" }
+                        0 { $htmltablerow += "<td class=""pass"">$(ConvertTo-HtmlText ($line."Unhealthy Queues"))</td>" }
+                        default { $htmltablerow += "<td class=""warn"">$(ConvertTo-HtmlText ($line."Unhealthy Queues"))</td>" }
                     }
                 }
                 
                 #Info for lagged queues
                 switch ($($line."Lagged Queues"))
                 {
-                    0 { $htmltablerow += "<td>$($line."Lagged Queues")</td>" }
-                    default { $htmltablerow += "<td class=""info"">$($line."Lagged Queues")</td>" }
+                    0 { $htmltablerow += "<td>$(ConvertTo-HtmlText ($line."Lagged Queues"))</td>" }
+                    default { $htmltablerow += "<td class=""info"">$(ConvertTo-HtmlText ($line."Lagged Queues"))</td>" }
                 }
                 
                 #Pass if healthy indexes = total copies
@@ -2025,15 +2120,15 @@ if ($($dags.count) -gt 0)
                 #Fail if healthy indexes = 0
                 if ($($line."Total Copies") -eq $($line."Healthy Indexes"))
                 {
-                    $htmltablerow += "<td class=""pass"">$($line."Healthy Indexes")</td>"
+                    $htmltablerow += "<td class=""pass"">$(ConvertTo-HtmlText ($line."Healthy Indexes"))</td>"
                 }
                 else
                 {
                     $dagsummary += "$($line.Database) - $string67 $($line."Unhealthy Indexes") $string65 $($line."Total Copies") $string66"
                     switch ($($line."Healthy Indexes"))
                     {
-                        0 { $htmltablerow += "<td class=""fail"">$($line."Healthy Indexes")</td>" }
-                        default { $htmltablerow += "<td class=""warn"">$($line."Healthy Indexes")</td>" }
+                        0 { $htmltablerow += "<td class=""fail"">$(ConvertTo-HtmlText ($line."Healthy Indexes"))</td>" }
+                        default { $htmltablerow += "<td class=""warn"">$(ConvertTo-HtmlText ($line."Healthy Indexes"))</td>" }
                     }
                 }
                 
@@ -2042,14 +2137,14 @@ if ($($dags.count) -gt 0)
                 #Pass if unhealthy indexes = 0
                 if ($($line."Total Copies") -eq $($line."Unhealthy Indexes"))
                 {
-                    $htmltablerow += "<td class=""fail"">$($line."Unhealthy Indexes")</td>"
+                    $htmltablerow += "<td class=""fail"">$(ConvertTo-HtmlText ($line."Unhealthy Indexes"))</td>"
                 }
                 else
                 {
                     switch ($($line."Unhealthy Indexes"))
                     {
-                        0 { $htmltablerow += "<td class=""pass"">$($line."Unhealthy Indexes")</td>" }
-                        default { $htmltablerow += "<td class=""warn"">$($line."Unhealthy Indexes")</td>" }
+                        0 { $htmltablerow += "<td class=""pass"">$(ConvertTo-HtmlText ($line."Unhealthy Indexes"))</td>" }
+                        default { $htmltablerow += "<td class=""warn"">$(ConvertTo-HtmlText ($line."Unhealthy Indexes"))</td>" }
                     }
                 }
                 
@@ -2086,58 +2181,58 @@ if ($($dags.count) -gt 0)
             foreach ($line in $dagdbcopyReport)
             {
                 $htmltablerow = "<tr>"
-                $htmltablerow += "<td><strong>$($line."Database Copy")</strong></td>"
-                $htmltablerow += "<td>$($line."Database Name")</td>"
-                $htmltablerow += "<td>$($line."Mailbox Server")</td>"
-                $htmltablerow += "<td>$($line."Activation Preference")</td>"
+                $htmltablerow += "<td><strong>$(ConvertTo-HtmlText ($line."Database Copy"))</strong></td>"
+                $htmltablerow += "<td>$(ConvertTo-HtmlText ($line."Database Name"))</td>"
+                $htmltablerow += "<td>$(ConvertTo-HtmlText ($line."Mailbox Server"))</td>"
+                $htmltablerow += "<td>$(ConvertTo-HtmlText ($line."Activation Preference"))</td>"
                 
                 Switch ($($line."Status"))
                 {
-                    "Healthy" { $htmltablerow += "<td class=""pass"">$($line."Status")</td>" }
-                    "Mounted" { $htmltablerow += "<td class=""pass"">$($line."Status")</td>" }
-                    "Failed" { $htmltablerow += "<td class=""fail"">$($line."Status")</td>" }
-                    "FailedAndSuspended" { $htmltablerow += "<td class=""fail"">$($line."Status")</td>" }
-                    "ServiceDown" { $htmltablerow += "<td class=""fail"">$($line."Status")</td>" }
-                    "Dismounted" { $htmltablerow += "<td class=""fail"">$($line."Status")</td>" }
-                    default { $htmltablerow += "<td class=""warn"">$($line."Status")</td>" }
+                    "Healthy" { $htmltablerow += "<td class=""pass"">$(ConvertTo-HtmlText ($line."Status"))</td>" }
+                    "Mounted" { $htmltablerow += "<td class=""pass"">$(ConvertTo-HtmlText ($line."Status"))</td>" }
+                    "Failed" { $htmltablerow += "<td class=""fail"">$(ConvertTo-HtmlText ($line."Status"))</td>" }
+                    "FailedAndSuspended" { $htmltablerow += "<td class=""fail"">$(ConvertTo-HtmlText ($line."Status"))</td>" }
+                    "ServiceDown" { $htmltablerow += "<td class=""fail"">$(ConvertTo-HtmlText ($line."Status"))</td>" }
+                    "Dismounted" { $htmltablerow += "<td class=""fail"">$(ConvertTo-HtmlText ($line."Status"))</td>" }
+                    default { $htmltablerow += "<td class=""warn"">$(ConvertTo-HtmlText ($line."Status"))</td>" }
                 }
                 
                 if ($($line."Copy Queue") -lt $replqueuewarning)
                 {
-                    $htmltablerow += "<td class=""pass"">$($line."Copy Queue")</td>"
+                    $htmltablerow += "<td class=""pass"">$(ConvertTo-HtmlText ($line."Copy Queue"))</td>"
                 }
                 else
                 {
-                    $htmltablerow += "<td class=""warn"">$($line."Copy Queue")</td>"
+                    $htmltablerow += "<td class=""warn"">$(ConvertTo-HtmlText ($line."Copy Queue"))</td>"
                 }
                 
                 if (($($line."Replay Queue") -lt $replqueuewarning) -or ($($line."Replay Lagged") -eq $true))
                 {
-                    $htmltablerow += "<td class=""pass"">$($line."Replay Queue")</td>"
+                    $htmltablerow += "<td class=""pass"">$(ConvertTo-HtmlText ($line."Replay Queue"))</td>"
                 }
                 else
                 {
-                    $htmltablerow += "<td class=""warn"">$($line."Replay Queue")</td>"
+                    $htmltablerow += "<td class=""warn"">$(ConvertTo-HtmlText ($line."Replay Queue"))</td>"
                 }
                 
 
                 Switch ($($line."Replay Lagged"))
                 {
-                    $true { $htmltablerow += "<td class=""info"">$($line."Replay Lagged")</td>" }
-                    default { $htmltablerow += "<td>$($line."Replay Lagged")</td>" }
+                    $true { $htmltablerow += "<td class=""info"">$(ConvertTo-HtmlText ($line."Replay Lagged"))</td>" }
+                    default { $htmltablerow += "<td>$(ConvertTo-HtmlText ($line."Replay Lagged"))</td>" }
                 }
 
                 Switch ($($line."Truncation Lagged"))
                 {
-                    $true { $htmltablerow += "<td class=""info"">$($line."Truncation Lagged")</td>" }
-                    default { $htmltablerow += "<td>$($line."Truncation Lagged")</td>" }
+                    $true { $htmltablerow += "<td class=""info"">$(ConvertTo-HtmlText ($line."Truncation Lagged"))</td>" }
+                    default { $htmltablerow += "<td>$(ConvertTo-HtmlText ($line."Truncation Lagged"))</td>" }
                 }
                 
                 Switch ($($line."Content Index"))
                 {
-                    "Healthy" { $htmltablerow += "<td class=""pass"">$($line."Content Index")</td>" }
-                    "Disabled" { $htmltablerow += "<td class=""info"">$($line."Content Index")</td>" }
-                    default { $htmltablerow += "<td class=""warn"">$($line."Content Index")</td>" }
+                    "Healthy" { $htmltablerow += "<td class=""pass"">$(ConvertTo-HtmlText ($line."Content Index"))</td>" }
+                    "Disabled" { $htmltablerow += "<td class=""info"">$(ConvertTo-HtmlText ($line."Content Index"))</td>" }
+                    default { $htmltablerow += "<td class=""warn"">$(ConvertTo-HtmlText ($line."Content Index"))</td>" }
                 }
                 
                 $htmltablerow += "</tr>"
@@ -2183,7 +2278,7 @@ if ($($dags.count) -gt 0)
             foreach ($line in $dagmemberReport)
             {
                 $htmltablerow = "<tr>"
-                $htmltablerow += "<td><strong>$($line."Server")</strong></td>"
+                $htmltablerow += "<td><strong>$(ConvertTo-HtmlText ($line."Server"))</strong></td>"
                 $htmltablerow += (New-DAGMemberHTMLTableCell "ClusterService")
                 $htmltablerow += (New-DAGMemberHTMLTableCell "ReplayService")
                 $htmltablerow += (New-DAGMemberHTMLTableCell "ActiveManager")
@@ -2233,9 +2328,11 @@ if ($($dags.count) -gt 0)
 else
 {
     $tmpstring = "No DAGs found"
+    if ($dagdiscoveryfailed) { $tmpstring = "DAGs could not be retrieved" }
     if ($Log) {Write-LogFile $tmpstring}
     Write-Verbose $tmpstring
     $dagreporthtml = "<p>No database availability groups found.</p>"
+    if ($dagdiscoveryfailed) { $dagreporthtml = "<p>Database availability groups could not be retrieved.</p>" }
 }
 ### End DAG Health Report
 
@@ -2352,10 +2449,10 @@ if ($ReportMode -or $SendEmail -or $PSBoundParameters.ContainsKey('ReportFile'))
     foreach ($reportline in $report)
     {
         $htmltablerow = "<tr>"
-        $htmltablerow += "<td>$($reportline.server)</td>"
-        $htmltablerow += "<td>$($reportline.site)</td>"
-        $htmltablerow += "<td>$($reportline.roles)</td>"
-        $htmltablerow += "<td>$($reportline.version)</td>"                    
+        $htmltablerow += "<td>$(ConvertTo-HtmlText ($reportline.server))</td>"
+        $htmltablerow += "<td>$(ConvertTo-HtmlText ($reportline.site))</td>"
+        $htmltablerow += "<td>$(ConvertTo-HtmlText ($reportline.roles))</td>"
+        $htmltablerow += "<td>$(ConvertTo-HtmlText ($reportline.version))</td>"                    
         $htmltablerow += (New-ServerHealthHTMLTableCell "dns")
         $htmltablerow += (New-ServerHealthHTMLTableCell "ping")
         
@@ -2387,23 +2484,23 @@ if ($ReportMode -or $SendEmail -or $PSBoundParameters.ContainsKey('ReportFile'))
         #$htmltablerow += (New-ServerHealthHTMLTableCell "Transport Queue")
         if ($($reportline."Transport Queue") -match "Pass")
         {
-            $htmltablerow += "<td class=""pass"">$($reportline."Transport Queue")</td>"
+            $htmltablerow += "<td class=""pass"">$(ConvertTo-HtmlText ($reportline."Transport Queue"))</td>"
         }
         elseif ($($reportline."Transport Queue") -match "Warn")
         {
-            $htmltablerow += "<td class=""warn"">$($reportline."Transport Queue")</td>"
+            $htmltablerow += "<td class=""warn"">$(ConvertTo-HtmlText ($reportline."Transport Queue"))</td>"
         }
         elseif ($($reportline."Transport Queue") -match "Fail")
         {
-            $htmltablerow += "<td class=""fail"">$($reportline."Transport Queue")</td>"
+            $htmltablerow += "<td class=""fail"">$(ConvertTo-HtmlText ($reportline."Transport Queue"))</td>"
         }
         elseif ($($reportline."Transport Queue") -eq "n/a")
         {
-            $htmltablerow += "<td>$($reportline."Transport Queue")</td>"
+            $htmltablerow += "<td>$(ConvertTo-HtmlText ($reportline."Transport Queue"))</td>"
         }
         else
         {
-            $htmltablerow += "<td class=""warn"">$($reportline."Transport Queue")</td>"
+            $htmltablerow += "<td class=""warn"">$(ConvertTo-HtmlText ($reportline."Transport Queue"))</td>"
         }
         $htmltablerow += (New-ServerHealthHTMLTableCell "PF DBs Mounted")
         $htmltablerow += (New-ServerHealthHTMLTableCell "MB DBs Mounted")
