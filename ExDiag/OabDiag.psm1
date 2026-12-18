@@ -272,7 +272,7 @@ function Get-OabDiagEvents {
         [switch]$IncludeSecurityLog
     )
     $start = (Get-Date).AddHours(-$Hours)
-    $defs  = Get-OabDiagEventDefinition
+    $defs  = @(Get-OabDiagEventDefinition)    # keep an array even for a single configured definition
     if ($IncludeSecurityLog) {
         $defs += @{ Role = 'Exchange'; Log = 'Security'; Ids = 4625; Provider = 'Security-Auditing'; Topic = 'Fehlgeschlagene Anmeldung' }
     }
