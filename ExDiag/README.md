@@ -60,7 +60,8 @@ Ausgabe: `ExDiag-Report-*.html` (alle Tabellen in einer Datei), je Tabelle eine 
 |---|---|
 | `Get-ExDiagServer` | Server, Version, Generation (2013/2016/2019/SE aus dem Build), Standort |
 | `Get-ExDiagEndpoint` | MAPI, EWS, OAB, OWA, ECP, ActiveSync, Autodiscover, PowerShell, Outlook Anywhere, SCP: URLs, Hostnamen, IIS-/interne/externe Authentifizierungsmethoden |
-| `Get-ExDiagCertificate` | Zertifikate je Server: Dienste, Ablauf, Status, Namen |
+| `Get-ExDiagCertificate` | Zertifikate je Server: Dienste, Ablauf, Status, Namen, Art (OAuth, Federation, Exchange-Standard, WMSvc, Dienstzertifikat) und Quelle (Exchange selbstsigniert, interne CA, öffentliche CA) |
+| `Get-ExDiagClientProtocol` | IMAP- und POP-Einstellungen je Server: `X509CertificateName`, Verbindungsnamen, dazu das Zertifikat, auf das der Name zeigt |
 | `Get-ExDiagAuthConfig` | OAuth-Zertifikat (aktuell/nächstes/vorheriges), Federation Trust mit Zertifikaten, Federated Organization Identifier, Auth-Server, Partneranwendungen, Intra-Organization Connectors, Organisationsschalter |
 | `Get-ExDiagOabConfig` | OABs mit `GlobalWebDistributionEnabled`, VDir-Liste, GeneratingMailbox; OAB je Datenbank (explizit oder Standard); Address Book Policies; Arbitration-Mailboxes mit Server-Generation |
 | `Get-ExDiagServerSecurity` | LmCompatibilityLevel, NTLM-Einschränkungen, Bootzeit |
@@ -88,8 +89,24 @@ Ausgabe: `ExDiag-Report-*.html` (alle Tabellen in einer Datei), je Tabelle eine 
 | F15 | genau eine OABGen-Mailbox | manuell |
 | F16 | NTLM-/LSA-Einstellungen auf allen Servern gleich | GPO |
 | F17 | SPN und ASA passen zusammen; ohne SPN nur Hinweis „NTLM" | manuell |
+| F18 | MAPI/HTTP und Outlook Anywhere je Server gleich: Hostnamen intern/extern, IIS-Authentifizierung, OA-Client-Authentifizierung an MAPI aktiv | manuell |
+| F19 | übrige Exchange-Zertifikate gültig: OAuth, Federation, Exchange-Standard, WMSvc, IMAP/POP/UM und Zertifikate ohne Dienst (F06 deckt IIS/SMTP ab) | manuell |
+| F20 | IMAP/POP: `X509CertificateName` zeigt auf ein gültiges Zertifikat mit zugewiesenem Dienst; Quelle des Zertifikats; Abgleich mit den Verbindungsnamen | manuell |
 
 Status wie in der OAB-Matrix, zusätzlich **Info**. `Get-ExDiagFinding` arbeitet nur auf dem Inventar und greift nicht auf die Umgebung zu.
+
+### IMAP/POP und Zertifikatsname (F20)
+
+IMAP und POP binden kein Zertifikat per Thumbprint. Der Dienst nimmt den Namen aus `X509CertificateName` und verwendet ein Zertifikat des Servers, das diesen Namen trägt und dem der Dienst zugewiesen ist. ExDiag stellt je Server und Protokoll gegenüber:
+
+| Spalte | Inhalt |
+|---|---|
+| `X509CertificateName` | der Name, nach dem der Dienst sucht |
+| `ConnectionHosts` | Namen aus `InternalConnectionSettings` und `ExternalConnectionSettings`, auf die Clients verbinden; jeder muss im Zertifikat stehen |
+| `CertState` | „Zertifikat mit Dienst", „Name passt, Dienst nicht zugewiesen", „kein Zertifikat für den Namen", jeweils mit Zusatz „abgelaufen" |
+| `CertSource` | Exchange selbstsigniert, interne CA oder öffentliche CA |
+
+Die Quelle stammt aus `IsSelfSigned` und `RootCAType` von `Get-ExchangeCertificate` (`ThirdParty` = öffentlich; `Enterprise`, `GroupPolicy`, `Registry` = intern). Passen mehrere Zertifikate, nimmt ExDiag das am längsten gültige; welches der Dienst in diesem Fall tatsächlich wählt, ist nicht geprüft. Der Auslieferungszustand (Servername mit selbstsigniertem Zertifikat) erscheint als Info, weil der Dienst dann meist ungenutzt ist.
 
 ### HealthChecker
 
