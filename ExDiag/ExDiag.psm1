@@ -28,6 +28,8 @@ function Get-ExDiagConfig {
         CertWarnDays = 60
         Endpoints = $null
         OAuthProtocols = @('MAPI', 'EWS', 'OAB', 'Autodiscover')
+        PerServerHostProtocols = @('PowerShell')
+        InfoHostProtocols = @('Autodiscover')
         IisSites = @(
             @{ Site = 'Default Web Site';  Port = 443; Role = 'FrontEnd' }
             @{ Site = 'Exchange Back End'; Port = 444; Role = 'BackEnd' }
@@ -856,6 +858,7 @@ function Get-ExDiagFinding {
         $byProto[$r.Protocol].Add($r)
     }
     $hostDiff = New-Object System.Collections.Generic.List[string]
+    $hostNote = New-Object System.Collections.Generic.List[string]
     $authDiff = New-Object System.Collections.Generic.List[string]
     $epDiff   = New-Object System.Collections.Generic.List[string]
     $swDiff   = New-Object System.Collections.Generic.List[string]
@@ -863,7 +866,14 @@ function Get-ExDiagFinding {
     foreach ($proto in $byProto.Keys) {
         $rows = $byProto[$proto]
         $g = Get-ExDiagGroup -Rows $rows -Property 'InternalHost', 'ExternalHost'
-        if ($g.Count -gt 1) { $hostDiff.Add(('{0}: {1}' -f $proto, (Format-ExDiagGroup $g))) }
+        if ($g.Count -gt 1) {
+            # PerServerHostProtocols carry the server name by design (PowerShell VDir) and are not compared.
+            # InfoHostProtocols: clients do not use these URLs (Autodiscover works through SCP and DNS), so a
+            # difference is shown without rating.
+            if (@((Get-ExDiagConfig).PerServerHostProtocols) -contains $proto) { }
+            elseif (@((Get-ExDiagConfig).InfoHostProtocols) -contains $proto) { $hostNote.Add(('{0}: {1}' -f $proto, (Format-ExDiagGroup $g))) }
+            else { $hostDiff.Add(('{0}: {1}' -f $proto, (Format-ExDiagGroup $g))) }
+        }
         if ($proto -eq 'SCP') { continue }
         $g = Get-ExDiagGroup -Rows $rows -Property 'IISAuth', 'InternalAuth', 'ExternalAuth', 'Extra'
         if ($g.Count -gt 1) { $authDiff.Add(('{0}: {1}' -f $proto, (Format-ExDiagGroup $g))) }
@@ -875,8 +885,11 @@ function Get-ExDiagFinding {
         if ($g.Count -gt 1) { $swDiff.Add(('{0}: {1}' -f $proto, (Format-ExDiagGroup $g))) }
     }
     $ts = 'Get-<Protokoll>VirtualDirectory -ADPropertiesOnly | ft Server,InternalUrl,ExternalUrl,*AuthenticationMethods'
-    $st = 'Ausgeschlossen'; if ($hostDiff.Count -gt 0) { $st = 'Bestätigt' }
-    $f.Add((New-ExDiagFinding 'F01' 'Endpunkte' 'Hostnamen je Protokoll auf allen Servern gleich' $st ($hostDiff -join ' ## ') $ts 'manuell: Set-<Protokoll>VirtualDirectory -InternalUrl/-ExternalUrl; Set-ClientAccessService -AutoDiscoverServiceInternalUri' 'IIS-Log, HttpProxy-Logs'))
+    $st = 'Ausgeschlossen'; if ($hostNote.Count -gt 0) { $st = 'Info' }; if ($hostDiff.Count -gt 0) { $st = 'Bestätigt' }
+    $hostText = New-Object System.Collections.Generic.List[string]
+    foreach ($x in $hostDiff) { $hostText.Add($x) }
+    foreach ($x in $hostNote) { $hostText.Add('ohne Wirkung für Clients: ' + $x) }
+    $f.Add((New-ExDiagFinding 'F01' 'Endpunkte' 'Hostnamen je Protokoll auf allen Servern gleich' $st ($hostText -join ' ## ') $ts 'manuell: Set-<Protokoll>VirtualDirectory -InternalUrl/-ExternalUrl; Set-ClientAccessService -AutoDiscoverServiceInternalUri' 'IIS-Log, HttpProxy-Logs'))
     $st = 'Ausgeschlossen'; if ($authDiff.Count -gt 0) { $st = 'Bestätigt' }
     $f.Add((New-ExDiagFinding 'F02' 'Authentifizierung' 'Authentifizierungsmethoden je Protokoll auf allen Servern gleich' $st ($authDiff -join ' ## ') ($ts + '; Client-Seite: Get-OutlookGPOAudit.ps1 (github.com/jahube/GPO_Report_Outlook); Channel Binding hinter Load Balancer: Find-CBTExposure.ps1 (github.com/jahube/RC4-KerberosAudit)') 'manuell: Set-<Protokoll>VirtualDirectory -IISAuthenticationMethods/-InternalAuthenticationMethods; Set-OutlookAnywhere' 'IIS-Log (401-Substatus), Security 4625'))
     $st = 'Ungeprüft'; $b = 'nur mit -IncludeIisMetabase'
@@ -918,7 +931,14 @@ function Get-ExDiagFinding {
         if ($r.Protocol -eq 'SCP') { continue }
         $k = $r.Server
         if (-not $hostsByServer.ContainsKey($k)) { $hostsByServer[$k] = @{} }
-        foreach ($h in $r.InternalHost, $r.ExternalHost) { if ($h) { $hostsByServer[$k][$h] = $true } }
+        # http URLs (PowerShell VDir) need no certificate; a bare host name (Outlook Anywhere) counts
+        foreach ($u in $r.InternalUrl, $r.ExternalUrl) {
+            $text = [string]$u
+            if (-not $text) { continue }
+            if ($text -match '://' -and $text -notmatch '^https://') { continue }
+            $h = Get-ExDiagHost $text
+            if ($h) { $hostsByServer[$k][$h] = $true }
+        }
     }
     $expiry = New-Object System.Collections.Generic.List[string]
     $expired = $false
@@ -929,7 +949,9 @@ function Get-ExDiagFinding {
         foreach ($c in $certByServer[$srv]) {
             if (-not ($c.HasIis -or $c.HasSmtp)) { continue }
             if ($null -ne $c.DaysLeft -and $c.DaysLeft -lt $CertWarnDays) {
-                $expiry.Add(('{0}: {1} ({2}) noch {3} Tage' -f $srv, $c.Thumbprint, $c.Services, $c.DaysLeft))
+                $left = 'noch {0} Tage' -f $c.DaysLeft
+                if ($c.DaysLeft -lt 0) { $left = 'abgelaufen am {0:dd.MM.yyyy}' -f $c.NotAfter }
+                $expiry.Add(('{0}: {1} ({2}) {3}' -f $srv, $c.Thumbprint, $c.Services, $left))
                 if ($c.DaysLeft -lt 0) { $expired = $true }
             }
             if (-not $c.HasIis) { continue }
@@ -985,7 +1007,9 @@ function Get-ExDiagFinding {
                     if (-not $certKey.ContainsKey(($s.Server.ToLower() + '|' + $c.Thumbprint))) { $missing.Add($s.Server) }
                 }
             }
-            $parts.Add(('{0}: {1}, noch {2} Tage, fehlt auf [{3}]' -f $c.Slot, $c.Thumbprint, $c.DaysLeft, ($missing -join ',')))
+            $line = '{0}: {1}, noch {2} Tage' -f $c.Slot, $c.Thumbprint, $c.DaysLeft
+            if ($missing.Count -gt 0) { $line = $line + ', fehlt auf: ' + ($missing -join ',') }
+            $parts.Add($line)
             if ($c.Slot -ne 'OrgCertificate') { continue }
             if ($null -ne $c.DaysLeft -and $c.DaysLeft -lt $CertWarnDays) { $st = 'Verdacht' }
             if ($null -ne $c.DaysLeft -and $c.DaysLeft -lt 0) { $st = 'Bestätigt' }
@@ -1022,8 +1046,13 @@ function Get-ExDiagFinding {
         if (-not $g.ContainsKey($k)) { $g[$k] = New-Object System.Collections.Generic.List[string] }
         $g[$k].Add(('{0}@{1}/{2}' -f $d.Database, $d.Server, $d.Generation))
     }
-    $st = 'Ausgeschlossen'; if ($g.Count -gt 1) { $st = 'Verdacht' }
-    $f.Add((New-ExDiagFinding 'F13' 'OAB' 'OAB-Zuweisung auf Datenbankebene einheitlich' $st (Format-ExDiagGroup $g) 'Get-MailboxDatabase | ft Name,Server,OfflineAddressBook; Get-AddressBookPolicy | ft Name,OfflineAddressBook' 'Set-ExDiagDatabaseOab -Database <DB> -OfflineAddressBook <OAB>'))
+    $oabNames = @{}
+    foreach ($d in $dbRows) { $oabNames[([string]$d.EffectiveOab).TrimStart('\').ToLower()] = $true }
+    $st = 'Ausgeschlossen'; $b13 = Format-ExDiagGroup $g
+    if ($g.Count -gt 1) { $st = 'Verdacht' }
+    # same OAB everywhere, only partly assigned explicitly: no difference for clients
+    if ($g.Count -gt 1 -and $oabNames.Count -eq 1) { $st = 'Info'; $b13 = 'überall dasselbe OAB, teils ausdrücklich an der Datenbank zugewiesen: ' + $b13 }
+    $f.Add((New-ExDiagFinding 'F13' 'OAB' 'OAB-Zuweisung auf Datenbankebene einheitlich' $st $b13 'Get-MailboxDatabase | ft Name,Server,OfflineAddressBook; Get-AddressBookPolicy | ft Name,OfflineAddressBook' 'Set-ExDiagDatabaseOab -Database <DB> -OfflineAddressBook <OAB>'))
 
     # --- arbitration mailboxes ---
     $maxRank = 0
@@ -1072,6 +1101,9 @@ function Get-ExDiagFinding {
         if ($r.Protocol -eq 'OutlookAnywhere') { $oaBy[$r.Server.ToLower()] = $r }
     }
     $div = New-Object System.Collections.Generic.List[string]
+    # IIS methods of MAPI and OA differ in the delivery state (OA carries Basic). Shown, not rated; what is
+    # rated is the method OA hands to the client and the host names.
+    $iisNote = New-Object System.Collections.Generic.List[string]
     $missing = New-Object System.Collections.Generic.List[string]
     foreach ($s in $inv.Servers) {
         $k = $s.Server.ToLower()
@@ -1088,7 +1120,7 @@ function Get-ExDiagFinding {
             $have.Sort()
             $sets[$pair[0]] = ($have -join ',')
         }
-        if ($sets['MAPI'] -ne $sets['OA']) { $parts.Add(('IIS-Auth MAPI={0} OA={1}' -f $sets['MAPI'], $sets['OA'])) }
+        if ($sets['MAPI'] -ne $sets['OA']) { $iisNote.Add(('{0}: IIS-Auth MAPI={1} OA={2}' -f $s.Server, $sets['MAPI'], $sets['OA'])) }
         foreach ($side in @(@('intern', $o.InternalAuth), @('extern', $o.ExternalAuth))) {
             $clientAuth = ([string]$side[1]).ToLower()
             if ($clientAuth -and (',' + $sets['MAPI'] + ',') -notmatch (',' + [regex]::Escape($clientAuth) + ',')) {
@@ -1101,6 +1133,7 @@ function Get-ExDiagFinding {
     $st = 'Ausgeschlossen'
     $all = New-Object System.Collections.Generic.List[string]
     foreach ($x in $div) { $all.Add($x) }
+    if ($iisNote.Count -gt 0) { $st = 'Info'; $all.Add('IIS-Methoden verschieden, ohne Bewertung: ' + ($iisNote -join '; ')) }
     if ($missing.Count -gt 0) { $st = 'Ungeprüft'; $all.Add('nicht verglichen (MAPI- oder OA-Eintrag fehlt): ' + ($missing -join ', ')) }
     if ($div.Count -gt 0) { $st = 'Verdacht' }
     $b = $all -join ' ## '
