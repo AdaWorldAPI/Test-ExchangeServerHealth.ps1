@@ -48,7 +48,9 @@ Ausgabe: `ExDiag-Report-*.html` (alle Tabellen in einer Datei), je Tabelle eine 
 | `-SessionMethod Auto/Existing/Remote/SnapIn`, `-Server` | Auto nimmt vorhandene Cmdlets, sonst Remote PowerShell (Kerberos), sonst das Snap-in. Das Snap-in umgeht RBAC und ist nur der Ausweg, wenn Remote PowerShell nicht geht. |
 | `-IncludeIisMetabase` | fragt IIS jedes Servers ab (langsamer); liefert Extended Protection, die Basic/Windows/Forms/OAuth/ADFS-Schalter und per WinRM die IIS-Sites mit Bindings und gebundenem Zertifikat (F21–F23) |
 | `-SkipServerSecurity` | lässt die Registry-Abfrage (NTLM/LSA) per WinRM weg |
-| `-IncludeOabDeepDive`, `-Hours`, `-OabDomainController` | hängt `Invoke-OabDiagnostics` an; DCs werden nur abgefragt, wenn sie mit `-OabDomainController` oder in der Konfiguration genannt sind |
+| `-IncludeOabDeepDive`, `-Hours` | hängt `Invoke-OabDiagnostics` an. Liest nur lokal; sinnvoll auf dem generierenden Exchange-Server |
+| `-OabLocalDataPath` | Ordner mit Dateien, die auf DCs lokal mit `Export-OabDiagLocalData` erzeugt wurden |
+| `-OabDomainController`, `-SelectOabDomainController`, `-AllowOabRemote` | Fernabfrage als Ausnahme, siehe [OabDiag](#fernabfrage-als-ausnahme) |
 | `-IncludeRuntimeHealth`, `-SkipMapiTest` | hängt die Laufzeitprüfungen aus `ExHealth.psm1` an (H01–H08) |
 | `-HealthCheckerXmlPath` | liest vorhandene `HealthChecker-*.xml` aus einem Ordner ein, ohne HealthChecker zu starten |
 | `-HealthCheckerPath` | führt `HealthChecker.ps1` gegen alle Server aus, baut dessen HTML-Bericht und übernimmt die rot/gelb markierten Zeilen in die Befundtabelle |
@@ -183,18 +185,41 @@ PowerShell-Modul für PS 5.1. Es sammelt Events und Zustände ein, wertet sie ü
 
 ## Voraussetzungen
 
-- Exchange Management Shell auf einem Exchange-Server, RSAT-Modul `ActiveDirectory`
-- Leserechte auf Exchange-Konfiguration, AD-ACLs und Eventlogs des generierenden Exchange-Servers
-- WinRM zum generierenden Server (Bootzeit, OAB-Dateien)
-- nur mit `-DomainController`: Leserechte auf die Eventlogs und WinRM (Registry-Abfrage) der dort genannten DCs
+- Exchange Management Shell **auf dem generierenden Exchange-Server**, RSAT-Modul `ActiveDirectory`
+- Leserechte auf Exchange-Konfiguration, AD-ACLs und die lokalen Eventlogs
+- für DC-Daten: jemand mit Anmeldung an einem DC, der dort `Export-OabDiagLocalData` ausführt
 
-### Domain Controller
+### Lokal zuerst
 
-Die OAB-Eingrenzung fragt von sich aus keinen Domain Controller ab und ermittelt auch nicht die DCs der Domäne. Abgefragt werden nur DCs, die ausdrücklich genannt sind: mit `Invoke-OabDiagnostics -DomainController <DC1>,<DC2>`, im Gesamtlauf mit `Invoke-ExDiagnostics -OabDomainController <DC1>,<DC2>`, oder fest in `ExDiag.config.psd1` unter `OabDiag.DomainControllers`. Der Parameter hat Vorrang vor der Konfiguration.
+Die OAB-Eingrenzung liest Eventlogs lokal und über einen XML-Filter (`Get-WinEvent -FilterXml`): Der Eventlog-Dienst wertet Event-IDs und Zeitfenster selbst aus und liefert nur die Treffer. Ein lokaler Lesezugriff erzeugt keine Netzwerkanmeldung und keinen RPC-Zugriff auf einen anderen Rechner.
 
-Je genanntem DC: Eventlogs System und NTLM/Operational per RPC (`Get-WinEvent -ComputerName`), Registrywert `RestrictRemoteSam` per WinRM (`-SkipDcRegistry` lässt das weg), ACL des Arbitration-Kontos per LDAP. Für den ACL-Vergleich (R12) braucht es mindestens zwei DCs.
+| Rechner | Weg | Zugriff |
+|---|---|---|
+| generierender Exchange-Server | `Invoke-OabDiagnostics` dort ausführen | lokal: Eventlogs, Bootzeit, OAB-Dateien |
+| Domain Controller | dort `Export-OabDiagLocalData -AccountDn <DN des Arbitration-Kontos>` ausführen, Datei kopieren, `-LocalDataPath <Ordner>` | lokal auf dem DC: Eventlogs System und NTLM/Operational, Registrywert `RestrictRemoteSam`, ACL des Kontos, wie dieser DC sie hält |
+| generierender Server, wenn der Lauf woanders stattfindet | dort `Export-OabDiagLocalData`, Datei mit `-LocalDataPath` | lokal dort: Eventlogs. Bootzeit und OAB-Dateien bleiben „Ungeprüft" |
 
-Ohne Angabe bleiben die Zeilen zu Remote SAM (R11), ACL-Replikation (R12) und die Eventauswertung der DC-Seite „Ungeprüft". Der Lauf nennt dabei die DCs, die der generierende Exchange-Server gerade verwendet; das sind die sinnvollen Kandidaten für `-DomainController`.
+`Export-OabDiagLocalData` schreibt `OabDiag-Local-<Rechner>-<Zeit>.json`. Die Datei enthält Rechnername, Ersteller, die gefilterten Events (Text bis 400 Zeichen), den Registrywert und die ACL als SDDL. Auf dem DC genügt die Datei `OabDiag.psm1`; Exchange-Cmdlets braucht der Export nicht, für die ACL das AD-Modul. Den DN des Kontos nennt der Lauf auf dem Exchange-Server in seinem Hinweis.
+
+Eine Datei zählt nur als vollständig gelesen, wenn ihr Zeitraum (`-Hours` beim Export) mindestens so weit zurückreicht wie der des Laufs und sie nicht älter ist als `LocalDataMaxAgeHours` (Standard 12 Stunden, `ExDiag.config.psd1`). Sonst bleiben gefundene Events in der Tabelle, die betroffenen Zeilen werden aber „Ungeprüft" statt „Ausgeschlossen". Dateien anderer Exchange-Server als des generierenden werden übersprungen. Ein DC, der benannt ist und zusätzlich eine Datei geliefert hat, zählt einmal.
+
+Was aus keiner Quelle gelesen wurde, gilt als nicht gelesen: Die Zeilen zu Remote SAM (R11), ACL-Replikation (R12, braucht zwei DCs) und die DC-Seite der Eventauswertung bleiben dann „Ungeprüft".
+
+### Fernabfrage als Ausnahme
+
+Von einem anderen Rechner wird nur gelesen, wenn das ausdrücklich verlangt ist. Die DCs der Domäne werden nie von sich aus abgefragt.
+
+| Schalter | Wirkung |
+|---|---|
+| `-AllowRemote` | generierender Exchange-Server, wenn der Lauf woanders stattfindet: Eventlogs per RPC, Bootzeit und OAB-Dateien per WinRM |
+| `-DomainController <DC1>,<DC2>` | genau diese DCs: Eventlogs per RPC, ACL per LDAP, Registry per WinRM (`-SkipDcRegistry` lässt die Registry weg) |
+| `-SelectDomainController` | Auswahl der DCs aus einer Liste; der Plan wird angezeigt und muss mit J bestätigt werden |
+| `-SelectMode GridView/Menu/Number` | Art der Auswahl; `Auto` nimmt `Out-GridView -PassThru`, sonst das Tastenmenü (Pfeiltasten, Leertaste, Enter), sonst die Eingabe von Nummern |
+
+Die Auswahlliste stammt aus einer einzigen Verzeichnisabfrage; die aufgelisteten DCs werden dabei nicht kontaktiert. DCs, die der generierende Exchange-Server gerade verwendet, und DCs seines AD-Standorts stehen oben und sind markiert; Standort und RODC sind eigene Spalten. Ohne Auswahl wird kein DC abgefragt.
+
+Jeder Lauf zeigt vor dem Einsammeln die Tabelle „Zugriffe dieses Laufs" (Rechner, Rolle, Zugriff lokal/Import/remote, was gelesen wird) und schreibt sie nach `OabDiag-Access-*.csv`. `OabDiag-EventSources-*.csv` hält je Rechner und Log fest, woher die Events kamen.
+
 - Datei ist UTF-8 mit BOM gespeichert; so bleiben Umlaute in PS 5.1 erhalten
 
 ## Ablauf
@@ -206,9 +231,9 @@ $m | Format-Table Id,Status,Hypothese,Befund -Wrap
 $m | Where-Object Status -ne 'Ausgeschlossen' | Format-List Id,Hypothese,Befund,AbhaengigVon,Troubleshooting,Fix,Logs
 ```
 
-Ausgabe im Zielordner: `OabDiag-Matrix-*.csv` (Semikolon, für Excel), `OabDiag-Events-*.csv`, `OabDiag-State-*.json`.
+Ausgabe im Zielordner: `OabDiag-Matrix-*.csv` (Semikolon, für Excel), `OabDiag-Events-*.csv`, `OabDiag-State-*.json`, `OabDiag-Access-*.csv`, `OabDiag-EventSources-*.csv`.
 
-Schalter: `-Sid` (SID aus dem Event vorgeben), `-IncludeSecurityLog` (4625 vom Exchange-Server), `-SkipDcRegistry`, `-SkipAuthz`.
+Schalter: `-Sid` (SID aus dem Event vorgeben), `-LocalDataPath`, `-IncludeSecurityLog` (4625 vom Exchange-Server), `-SkipAuthz`; für die Fernabfrage siehe oben.
 
 ## Funktionen
 
@@ -216,7 +241,10 @@ Schalter: `-Sid` (SID aus dem Event vorgeben), `-IncludeSecurityLog` (4625 vom E
 |---|---|---|
 | `Invoke-OabDiagnostics` | Gesamtlauf: Kontext → Events → Prüfungen → Matrix | nein |
 | `Get-OabDiagContext` | OABs, OABGen-Mailbox, generierender Server, Konto, die ausdrücklich genannten DCs | nein |
-| `Get-OabDiagEvents` | Events vom generierenden Exchange-Server und von den genannten DCs, eine Abfrage je Rechner und Log | nein |
+| `Get-OabDiagEvents` | Events lokal per XML-Filter, aus importierten Dateien und, nur auf Anforderung, per Fernabfrage | nein |
+| `Export-OabDiagLocalData` | lokal auf einem DC oder dem generierenden Server: Eventlogs, Registry, ACL in eine JSON-Datei | nein, schreibt eine Datei |
+| `Import-OabDiagLocalData` | liest diese Dateien aus einem Ordner, je Rechner die neueste | nein |
+| `Select-OabDiagDomainController` | Auswahl der DCs für die Fernabfrage (Grid View, Tastenmenü, Nummern) | nein |
 | `Get-OabDiagState` | alle Prüfungen, Ergebnis als flache Hashtable (`$null` = nicht geprüft) | nein |
 | `Get-OabDiagMatrix` | Regelauswertung auf dem Zustand; ohne Umgebung testbar | nein |
 | `Test-OabDiagAuthz` | ruft `AuthzInitializeContextFromSid` direkt auf (derselbe Aufruf wie im Event) | nein |
