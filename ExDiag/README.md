@@ -240,7 +240,11 @@ Rückweg je Fix: ACL-Fixes über `Restore-OabDiagAcl`; WAAG-Mitglied und OAB-Ver
 - **Verteilung:** Outlook „E-Mail-AutoKonfiguration testen" liefert eine OAB-URL; Download mit Postfach auf 2016 und auf SE.
 - **Zuweisung:** Address Book Policy → Datenbank → Standard-OAB; neue SE-Datenbanken mit derselben Zuweisung wie die alten.
 - **Weitere Arbitration-Mailboxes:** alle vor dem Abbau der 2016-Server auf SE; dieselben AD-Bedingungen gelten für deren Konten.
-- **Anmeldeaufforderungen bei versionsübergreifendem Zugriff:** VDir-URLs und Authentifizierungsmethoden 2016 gegen SE, NTLM-Richtlinien (R14), Extended Protection einheitlich.
+- **Anmeldeaufforderungen bei versionsübergreifendem Zugriff:** VDir-URLs und Authentifizierungsmethoden 2016 gegen SE, NTLM-Richtlinien (R14), Extended Protection einheitlich. Zwei Prüfungen außerhalb von ExDiag:
+  - Channel-Binding-Erzwingung auf HTTP.sys-Ebene und TLS-Terminierung am Load Balancer: [`Find-CBTExposure.ps1`](https://github.com/jahube/RC4-KerberosAudit/blob/main/Find-CBTExposure.ps1)
+  - Outlook-Einstellungen am Client (Autodiscover-Ausschlüsse, fest eingetragener RPC-Proxy, Modern Auth, MAPI/HTTP): [`Get-OutlookGPOAudit.ps1`](https://github.com/jahube/GPO_Report_Outlook), z. B. `.\Get-OutlookGPOAudit.ps1 -IncludeWPAD -GPOAnalysis` am Testclient
+- **Sicherheits-Defaults neuerer Windows-Versionen** (SMB, RC4, LDAP-Signierung, NTLM), falls die SE-Server auf einem neueren Windows laufen als die 2016er: [`Invoke-RC4Audit.ps1 -Mode Readiness`](https://github.com/jahube/RC4-KerberosAudit)
+- **Nachrichtenfluss** bei auffälligen Warteschlangen (H04): [Exchange-MessageTracking-GUI](https://github.com/jahube/Exchange-MessageTracking-GUI)
 - **Kerberos:** bei späterer SPN-/ASA-Einführung die ASA-Anmeldedaten auf allen Servern.
 - **Mehrere Domänen:** WAAG und Pre-Windows 2000 sind je Domäne zu prüfen; das Modul wertet die Domäne der Sitzung aus.
 - **Replikation:** nach jedem AD-Fix den von Exchange genutzten DC prüfen (`Get-ExchangeServer -Status`).
