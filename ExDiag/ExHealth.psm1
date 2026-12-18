@@ -176,7 +176,8 @@ function Get-ExHealthRuntime {
     <# .SYNOPSIS  Runs all runtime collectors for the given servers. Read-only. #>
     [CmdletBinding()]
     param([Parameter(Mandatory)][string[]]$Server, [switch]$SkipMapi)
-    $rt = @{ Errors = New-Object System.Collections.Generic.List[string]; Mapi = @() }
+    # Failed: per collector the number of servers whose query could not be executed (not: returned nothing)
+    $rt = @{ Errors = New-Object System.Collections.Generic.List[string]; Mapi = @(); Failed = @{} }
     $steps = @(
         @{ K = 'Services';    F = { param($s) Get-ExHealthService -Server $s } }
         @{ K = 'Components';  F = { param($s) Get-ExHealthComponent -Server $s } }
@@ -192,8 +193,9 @@ function Get-ExHealthRuntime {
         try {
             $res = & $st.F $Server
             $rt[$st.K] = $res.Rows
+            $rt.Failed[$st.K] = $res.Errors.Count
             foreach ($e in $res.Errors) { $rt.Errors.Add($e) }
-        } catch { $rt.Errors.Add(('{0}: {1}' -f $st.K, $_.Exception.Message)) }
+        } catch { $rt.Failed[$st.K] = 1; $rt.Errors.Add(('{0}: {1}' -f $st.K, $_.Exception.Message)) }
     }
     $rt.MapiTested = (-not $SkipMapi)
     return $rt
@@ -284,6 +286,19 @@ function Get-ExHealthFinding {
     if (-not $rt.MapiTested) { $st = 'Ungeprüft'; $b = 'übersprungen' }
     if ($bad.Count -gt 0) { $st = 'Bestätigt' }
     $f.Add((New-ExHealthFinding 'H07' 'Datenbanken' 'MAPI-Anmeldung an allen eingebundenen Datenbanken' $st $b 'Test-MAPIConnectivity -Server <Server>' 'manuell: Datenbank/Store prüfen' 'Application: MSExchangeIS'))
+
+    # A check whose collector failed for at least one server is not ruled out: without an observed
+    # problem it stays unchecked.
+    $failed = @{}
+    if ($rt.ContainsKey('Failed') -and $rt.Failed) { $failed = $rt.Failed }
+    $source = @{ H01 = 'Services'; H02 = 'Components'; H03 = 'HealthSets'; H04 = 'Queues'; H05 = 'Copies'; H06 = 'Replication'; H07 = 'Mapi' }
+    foreach ($x in $f) {
+        if ($x.Status -ne 'Ausgeschlossen') { continue }
+        $n = $failed[$source[$x.Id]]
+        if ($null -eq $n -or $n -le 0) { continue }
+        $x.Status = 'Ungeprüft'
+        $x.Befund = 'Abfrage für {0} Server gescheitert, übrige ohne Befund' -f $n
+    }
 
     $order  = @{ 'Bestätigt' = 0; 'Verdacht' = 1; 'Ungeprüft' = 2; 'Info' = 3; 'Ausgeschlossen' = 4 }
     $sorted = New-Object System.Collections.Generic.List[object]
