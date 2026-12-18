@@ -1,135 +1,123 @@
-# Exchange diagnostics
+# Exchange-Diagnose für 2016 / 2019 / SE
 
-This fork extends `Test-ExchangeServerHealth.ps1` (unmaintained upstream) for Exchange 2016 / 2019 / SE and adds three PowerShell 5.1 modules for coexistence diagnostics in the `ExDiag` folder:
+Fork von `Test-ExchangeServerHealth.ps1` (Paul Cunningham, upstream nicht mehr gepflegt). Das Skript ist für Exchange 2016, 2019 und SE erweitert; dazu kommen drei PowerShell-5.1-Module für die Koexistenz 2016 → SE.
 
-| File | Purpose |
+**Stand:** Skriptänderungen und Module sind noch gegen keine Exchange-Umgebung gelaufen. Zuerst in einer Testumgebung ausführen.
+
+## Inhalt
+
+| Datei | Zweck | Doku |
+|---|---|---|
+| [Loader.PS1](Loader.PS1) | Einzeiler zum Starten von `Install-ExDiag.ps1` direkt von GitHub (1-, 2- und 3-Zeilen-Fassung, `iex (irm …)`) | [Schnellstart](#schnellstart) |
+| [Install-ExDiag.ps1](Install-ExDiag.ps1) | lädt das Repo herunter, entsperrt die Dateien und lädt die Module | [Schnellstart](#schnellstart) |
+| [Test-ExchangeServerHealth.ps1](Test-ExchangeServerHealth.ps1) | Zustandsbericht je Server und DAG (Konsole, HTML, Mail), V1.18 | [Abschnitt unten](#test-exchangeserverhealthps1) |
+| [ExDiag/ExDiag.psm1](ExDiag/ExDiag.psm1) | Sitzung, Inventar (Endpunkte, Authentifizierungsmethoden, Zertifikate, OAuth, Federation, OAB je Datenbank), Befunde F00–F17, HealthChecker-Aufruf, HTML-Bericht | [ExDiag](ExDiag/README.md#exdiag--inventar-und-konsistenz) |
+| [ExDiag/ExHealth.psm1](ExDiag/ExHealth.psm1) | Laufzeitprüfungen H01–H07, Import der HealthChecker-Ergebnisse | [Laufzeitzustand](ExDiag/README.md#laufzeitzustand-exhealthpsm1), [HealthChecker](ExDiag/README.md#healthchecker) |
+| [ExDiag/OabDiag.psm1](ExDiag/OabDiag.psm1) | Eingrenzung von OAB-Event 17004 (R01–R18), Fixes mit Sicherung und Rückfrage | [OabDiag](ExDiag/README.md#oabdiag--eingrenzung-von-oab-fehlern-event-17004) |
+| [ExDiag/README.md](ExDiag/README.md) | vollständige Doku der Module | – |
+| [LICENSE](LICENSE) | MIT-Lizenz des Originals | – |
+
+## Schnellstart
+
+In einer PowerShell (5.1 oder 7) mit Zugriff auf github.com:
+
+```powershell
+iex (irm "https://raw.githubusercontent.com/AdaWorldAPI/Test-ExchangeServerHealth.ps1/master/Install-ExDiag.ps1")
+```
+
+Das lädt das Repo als ZIP, legt es unter `%USERPROFILE%\ExDiag` ab, entfernt die Download-Markierung mit `Unblock-File` und lädt die drei Module. Auf älteren Windows-Servern vorher TLS 1.2 einschalten; die Fassungen dazu stehen in [Loader.PS1](Loader.PS1).
+
+Der Einzeiler lässt die Funktion `Install-ExDiag` in der Sitzung zurück. Mit Parametern:
+
+```powershell
+Install-ExDiag -Path C:\Scripts\ExDiag -Force
+```
+
+| Parameter | Wirkung |
 |---|---|
-| `ExDiag/ExDiag.psm1` | Session setup (EMS, remote PowerShell, snap-in), inventory of endpoints, authentication methods, certificates, OAuth and federation, OAB assignment, consistency findings, HealthChecker wrapper, HTML report |
-| `ExDiag/ExHealth.psm1` | Runtime health (services, component states, health sets, queues, database copies, replication, MAPI) and import of HealthChecker results into the findings table |
-| `ExDiag/OabDiag.psm1` | Isolation of OAB generation failures (Event 17004) from event logs and AD checks, fixes with before/after snapshot and confirmation |
+| `-Path` | Zielordner |
+| `-Ref` | Branch, Tag oder Commit, Standard `master` |
+| `-Force` | überschreibt Dateien in einem nicht leeren Zielordner |
+| `-NoImport` | nur herunterladen und entsperren, zum Beispiel für Server ohne Internetzugang: auf einer Arbeitsstation ausführen und den Ordner kopieren |
 
-Documentation (German): [ExDiag/README.md](ExDiag/README.md).
+Danach in der Exchange Management Shell:
 
-## Changes to Test-ExchangeServerHealth.ps1 (V1.18)
+```powershell
+Invoke-ExDiagnostics -OutputPath C:\Temp\ExDiag -IncludeRuntimeHealth -IncludeOabDeepDive
+```
 
-- Detects Exchange 2019 and Exchange SE (build 15.2.2562 and later).
-- Uses the Exchange cmdlets of the current session if present; otherwise loads the Exchange 2010 snap-in or the snap-in of Exchange 2013 and later.
-- Five additional report columns for servers running Exchange 2016 or later. Each value starts with Pass, Warn or Fail; Warn and Fail are added to the server summary and count as alerts.
+Ohne das Startskript: Repo klonen oder als ZIP laden, dann entsperren und laden ([Vor dem ersten Laden](ExDiag/README.md#vor-dem-ersten-laden)):
 
-| Column | Check |
+```powershell
+Get-ChildItem -Path <Ordner des Repos> -Recurse -File | Unblock-File
+Import-Module <Ordner des Repos>\ExDiag\ExDiag.psm1
+```
+
+Die Module sind nicht signiert. Unter der Ausführungsrichtlinie `AllSigned` laden sie nicht.
+
+## Module
+
+| Thema | Einstieg | Doku |
+|---|---|---|
+| Gesamtlauf mit HTML-Bericht | `Invoke-ExDiagnostics` | [Schalter](ExDiag/README.md#exdiag--inventar-und-konsistenz) |
+| Was eingesammelt wird | `Get-ExDiagInventory` | [Tabelle](ExDiag/README.md#was-eingesammelt-wird) |
+| Konsistenzbefunde F00–F17 | `Get-ExDiagFinding` | [Befunde](ExDiag/README.md#befunde-get-exdiagfinding) |
+| HealthChecker ausführen und einlesen | `Invoke-ExDiagHealthChecker`, `Import-ExHealthChecker` | [HealthChecker](ExDiag/README.md#healthchecker) |
+| Laufzeitprüfungen H01–H07 | `Get-ExHealthRuntime`, `Get-ExHealthFinding` | [Laufzeitzustand](ExDiag/README.md#laufzeitzustand-exhealthpsm1) |
+| OAB-Event 17004 eingrenzen | `Invoke-OabDiagnostics` | [Ablauf](ExDiag/README.md#ablauf), [Matrix](ExDiag/README.md#matrix) |
+| Authz-Aufruf nachstellen | `Test-OabDiagAuthz` | [Authz-Repro](ExDiag/README.md#authz-repro-richtig-ausführen) |
+| Fixes mit Sicherung vorher/nachher | `Enable-OabDiagInheritance`, `Add-OabDiagWaagMember`, `Set-OabDiagWebDistribution`, `Set-ExDiagDatabaseOab` u. a. | [Fixes](ExDiag/README.md#fixes-sicherung-und-rückfrage) |
+| Benötigte Eventlogs | – | [Logs](ExDiag/README.md#benötigte-logs) |
+| Grenzen | – | [ExDiag](ExDiag/README.md#grenzen-von-exdiag), [OabDiag](ExDiag/README.md#grenzen) |
+
+## Test-ExchangeServerHealth.ps1
+
+Prüft alle Exchange-Server und DAGs der Organisation und gibt das Ergebnis in der Konsole aus, wahlweise als Logdatei, HTML-Bericht und HTML-Mail.
+
+```powershell
+.\Test-ExchangeServerHealth.ps1
+.\Test-ExchangeServerHealth.ps1 -Server <Server>
+.\Test-ExchangeServerHealth.ps1 -ReportMode -SendEmail
+```
+
+| Parameter | Wirkung |
 |---|---|
-| Component State | `Get-ServerComponentState`: components that are not active (maintenance mode); ForwardSyncDaemon and ProvisioningRps are ignored |
-| Health Sets | `Get-HealthReport`: Managed Availability health sets that are not healthy |
-| Extended Protection | `ExtendedProtectionTokenChecking` of the front-end virtual directories, counted as Require / Allow / None; a mix or all None is a warning. The back-end site is not covered. |
-| IIS Certificate | days until the IIS-bound certificate with the shortest lifetime expires; warning at 60 days (`$certwarndays`) |
-| Auth Certificate | OAuth certificate from `Get-AuthConfig` present on the server and days until it expires |
+| `-Server` | prüft einen einzelnen Server |
+| `-ServerList` | Textdatei mit Servernamen |
+| `-ReportMode` | erzeugt den HTML-Bericht |
+| `-ReportFile` | Dateiname des HTML-Berichts |
+| `-SendEmail` | verschickt den Bericht mit den SMTP-Einstellungen im Skript |
+| `-AlertsOnly` | verschickt nur bei mindestens einer Warnung oder einem Fehler |
+| `-Log` | schreibt eine Logdatei |
 
-Neither the script changes nor the modules have been run against an Exchange environment yet. Run them in a test environment first.
+Im Skript anzupassen:
 
----
+- SMTP-Einstellungen (`$smtpsettings`).
+- `ignorelist.txt` im Skriptordner für Server, DAGs und Datenbanken, die übersprungen werden.
+- Auf nicht englischen Servern die Rollennamen und das Wort für „Success", so wie `Test-ServiceHealth` und `Test-MAPIConnectivity` sie ausgeben:
 
-# Test-ExchangeServerHealth.ps1
-PowerShell script to generate a report of the health of an Exchange Server 2010/2013 environment.
-
-Performs a series of health checks on Exchange servers and DAGs and outputs the results to screen, and optionally to log file, HTML report, and HTML email.
-
-**Please note:** This script has slowly degraded over time as new versions and builds of Exchange have been released. This script is no longer being maintained for bugs, however you are free to fork the project to apply your own bug fixes and improvements to suit your needs.
-
-## Usage
-
-Create an ignorelist.txt file in the same folder as the script to specify any servers, DAGs, or databases you want the script to ignore (eg test/dev servers).
-
-Modify the SMTP settings in the script to send emails to your own address:
-
-```
-#...................................
-# Modify these Email Settings
-#...................................
-
-$smtpsettings = @{
-	To =  "administrator@exchangeserverpro.net"
-	From = "exchangeserver@exchangeserverpro.net"
-	Subject = "$reportemailsubject - $now"
-	SmtpServer = "smtp.exchangeserverpro.net"
-	}
-```
-
-When running the script on non-English servers you can modify the following variables in the script to match your language so that the script does not give errors or incorrect results.
-
-```
-#...................................
-# Modify these language 
-# localization strings.
-#...................................
-
-# The server roles must match the role names you see when you run Test-ServiceHealth.
-$casrole = "Client Access Server Role"
-$htrole = "Hub Transport Server Role"
-$mbrole = "Mailbox Server Role"
-$umrole = "Unified Messaging Server Role"
-
-# This should match the word for "Success", or the result of a successful Test-MAPIConnectivity test
-$success = "Success"
-```
-
-For example, a German system would use the following values:
-
-```
-# The server roles must match the role names you see when you run Test-ServiceHealth.
+```powershell
 $casrole = "Clientzugriffs-Serverrolle"
-$htrole = "Hub-Transport-Serverrolle"
-$mbrole = "Postfachserverrolle"
-$umrole = "Unified Messaging-Serverrolle"
-
-# This should match the word for "Success", or the result of a successful Test-MAPIConnectivity test
+$htrole  = "Hub-Transport-Serverrolle"
+$mbrole  = "Postfachserverrolle"
+$umrole  = "Unified Messaging-Serverrolle"
 $success = "Erfolgreich"
 ```
 
-## Parameters
+### Änderungen in V1.18
 
-- **-Server**, Perform a health check of a single server
-- **-ReportMode**, Set to $true to generate a HTML report. A default file name is used if none is specified.
-- **-ReportFile**, Allows you to specify a different HTML report file name than the default.
-- **-SendEmail**, Sends the HTML report via email using the SMTP configuration within the script.
-- **-AlertsOnly**, Only sends the email report if at least one error or warning was detected.
-- **-Log**, Writes a log file to help with troubleshooting.
+- Erkennt Exchange 2019 und Exchange SE (ab Build 15.2.2562).
+- Nutzt die Exchange-Cmdlets der laufenden Sitzung; sonst lädt es das Snap-in von Exchange 2010 oder das ab Exchange 2013.
+- Fünf zusätzliche Spalten für Server ab Exchange 2016. Jeder Wert beginnt mit Pass, Warn oder Fail; Warn und Fail stehen in der Zusammenfassung und zählen als Alarm.
 
-## Examples
+| Spalte | Prüfung |
+|---|---|
+| Component State | `Get-ServerComponentState`: nicht aktive Komponenten (Wartungsmodus); ForwardSyncDaemon und ProvisioningRps ausgenommen |
+| Health Sets | `Get-HealthReport`: Health Sets, die nicht fehlerfrei sind |
+| Extended Protection | `ExtendedProtectionTokenChecking` der Front-End-VDirs, gezählt nach Require / Allow / None; Mischung oder durchgehend None ist eine Warnung. Die Back-End-Site wird nicht geprüft. |
+| IIS Certificate | Tage bis zum Ablauf des an IIS gebundenen Zertifikats mit der kürzesten Laufzeit; Warnung ab 60 Tagen (`$certwarndays`) |
+| Auth Certificate | OAuth-Zertifikat aus `Get-AuthConfig` auf dem Server vorhanden, Tage bis zum Ablauf |
 
-`.\Test-ExchangeServerHealth.ps1`
+## Herkunft und Lizenz
 
-Checks all servers in the organization and outputs the results to the shell window.
-
-`.\Test-ExchangeServerHealth.ps1 -Server HO-EX2010-MB1`
-
-Checks the server HO-EX2010-MB1 and outputs the results to the shell window.
-
-`.\Test-ExchangeServerHealth.ps1 -ReportMode -SendEmail`
-
-Checks all servers in the organization, outputs the results to the shell window, a HTML report, and emails the HTML report to the address configured in the script.
-
-## More Information
-http://exchangeserverpro.com/powershell-script-exchange-server-health-check-report
-
-## Credits
-Written by: Paul Cunningham
-
-Find me on:
-
-* My Blog:	https://paulcunningham.me
-* Twitter:	https://twitter.com/paulcunningham
-* LinkedIn:	https://au.linkedin.com/in/cunninghamp/
-* Github:	https://github.com/cunninghamp
-
-Check out my [books](https://paulcunningham.me/books/) and [courses](https://paulcunningham.me/training/) to learn more about Office 365 and Exchange Server.
-
-Additional Credits (code contributions and testing):
-- [Chris Brown](http://twitter.com/chrisbrownie)
-- Ingmar Brückner
-- John A. Eppright
-- Jonas Borelius
-- Thomas Helmdach
-- Bruce McKay
-- Tony Holdgate
-- Ryan
-- [@andrewcr7](https://github.com/andrewcr7)
+Originalskript von Paul Cunningham mit Beiträgen von Chris Brown, Ingmar Brückner, John A. Eppright, Jonas Borelius, Thomas Helmdach, Bruce McKay, Tony Holdgate, Ryan und @andrewcr7; Quelle: https://github.com/cunninghamp/Test-ExchangeServerHealth.ps1. MIT-Lizenz, siehe [LICENSE](LICENSE).
