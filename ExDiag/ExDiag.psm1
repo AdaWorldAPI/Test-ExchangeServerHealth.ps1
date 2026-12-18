@@ -7,6 +7,7 @@
                  Get-ExDiagOabConfig, Get-ExDiagServerSecurity, Get-ExDiagSpn, Get-ExDiagInventory
     Analysis   : Get-ExDiagFinding                   (pure function on the inventory)
     External   : Invoke-ExDiagHealthChecker          (runs the signed CSS-Exchange HealthChecker.ps1)
+                 Runtime health and import of the HealthChecker results live in ExHealth.psm1 (same folder).
     Output     : Export-ExDiagReport                 (one HTML file + one CSV per table)
     Fix        : Set-ExDiagDatabaseOab               (before/after snapshot + confirmation)
     Entry      : Invoke-ExDiagnostics
@@ -790,6 +791,8 @@ function Export-ExDiagReport {
         [Parameter(Mandatory)][hashtable]$Inventory,
         [Parameter(Mandatory)]$Finding,
         $OabMatrix = @(),
+        # additional tables: @{ T = 'title'; N = 'file name part'; R = rows }
+        [hashtable[]]$ExtraSection = @(),
         [Parameter(Mandatory)][string]$OutputPath
     )
     if (-not (Test-Path $OutputPath)) { New-Item -ItemType Directory -Path $OutputPath -Force | Out-Null }
@@ -814,6 +817,7 @@ function Export-ExDiagReport {
         @{ T = 'ASA';                             N = 'Asa';           R = @($Inventory.Asa) }
         @{ T = 'NTLM/LSA je Server';              N = 'Security';      R = @($Inventory.Security) }
     )
+    foreach ($x in $ExtraSection) { $sections += @{ T = $x.T; N = $x.N; R = @($x.R) } }
     $sb = New-Object System.Text.StringBuilder
     [void]$sb.Append('<!DOCTYPE html><html><head><meta charset="utf-8"><title>ExDiag</title><style>')
     [void]$sb.Append('body{font-family:Segoe UI,Arial,sans-serif;font-size:13px;margin:24px}h1{font-size:20px}h2{font-size:15px;margin-top:28px;border-bottom:2px solid #e3000f}')
@@ -885,7 +889,11 @@ function Invoke-ExDiagnostics {
         [switch]$SkipServerSecurity,
         [switch]$IncludeOabDeepDive,
         [int]$Hours = 48,
+        [switch]$IncludeRuntimeHealth,
+        [switch]$SkipMapiTest,
         [string]$HealthCheckerPath,
+        # folder with existing HealthChecker-*.xml files to import without running HealthChecker
+        [string]$HealthCheckerXmlPath,
         [int]$CertWarnDays = 60
     )
     if (-not (Test-Path $OutputPath)) { New-Item -ItemType Directory -Path $OutputPath -Force | Out-Null }
@@ -904,14 +912,52 @@ function Invoke-ExDiagnostics {
         } catch { $inv.Errors.Add('OAB-Eingrenzung: ' + $_.Exception.Message) }
     }
 
-    if ($HealthCheckerPath) {
-        $fq = New-Object System.Collections.Generic.List[string]
-        foreach ($s in $inv.Servers) { $fq.Add($s.Server) }
-        try { Invoke-ExDiagHealthChecker -ScriptPath $HealthCheckerPath -Server $fq.ToArray() -OutputPath (Join-Path $OutputPath 'HealthChecker') -Confirm:$false | Out-Null }
-        catch { $inv.Errors.Add('HealthChecker: ' + $_.Exception.Message) }
+    $serverNames = New-Object System.Collections.Generic.List[string]
+    foreach ($s in $inv.Servers) { $serverNames.Add($s.Server) }
+    $extra = New-Object System.Collections.Generic.List[hashtable]
+    $all   = New-Object System.Collections.Generic.List[object]
+    foreach ($x in $findings) { $all.Add($x) }
+
+    $healthModule = Join-Path $PSScriptRoot 'ExHealth.psm1'
+    if ($IncludeRuntimeHealth -or $HealthCheckerPath -or $HealthCheckerXmlPath) {
+        try { Import-Module $healthModule -ErrorAction Stop -DisableNameChecking }
+        catch { $inv.Errors.Add('ExHealth.psm1: ' + $_.Exception.Message) }
     }
 
-    Export-ExDiagReport -Inventory $inv -Finding $findings -OabMatrix $oabMatrix -OutputPath $OutputPath | Out-Null
+    if ($IncludeRuntimeHealth -and (Get-Command Get-ExHealthRuntime -ErrorAction SilentlyContinue)) {
+        $rt = Get-ExHealthRuntime -Server $serverNames.ToArray() -SkipMapi:$SkipMapiTest
+        foreach ($x in @(Get-ExHealthFinding -Runtime $rt)) { $all.Add($x) }
+        foreach ($e in $rt.Errors) { $inv.Errors.Add('Laufzeit: ' + $e) }
+        $extra.Add(@{ T = 'Laufzeit: Dienste';              N = 'RtServices';    R = $rt.Services })
+        $extra.Add(@{ T = 'Laufzeit: Komponenten';          N = 'RtComponents';  R = $rt.Components })
+        $extra.Add(@{ T = 'Laufzeit: Health Sets (nicht fehlerfrei)'; N = 'RtHealthSets'; R = $rt.HealthSets })
+        $extra.Add(@{ T = 'Laufzeit: Warteschlangen';       N = 'RtQueues';      R = $rt.Queues })
+        $extra.Add(@{ T = 'Laufzeit: Datenbankkopien';      N = 'RtCopies';      R = $rt.Copies })
+        $extra.Add(@{ T = 'Laufzeit: Replikation';          N = 'RtReplication'; R = $rt.Replication })
+        $extra.Add(@{ T = 'Laufzeit: MAPI';                 N = 'RtMapi';        R = $rt.Mapi })
+    }
+
+    $hcFolder = $HealthCheckerXmlPath
+    if ($HealthCheckerPath) {
+        $hcFolder = Join-Path $OutputPath 'HealthChecker'
+        try { Invoke-ExDiagHealthChecker -ScriptPath $HealthCheckerPath -Server $serverNames.ToArray() -OutputPath $hcFolder -Confirm:$false | Out-Null }
+        catch { $inv.Errors.Add('HealthChecker: ' + $_.Exception.Message) }
+    }
+    if ($hcFolder -and (Get-Command Import-ExHealthChecker -ErrorAction SilentlyContinue)) {
+        $hc = Import-ExHealthChecker -Path $hcFolder
+        foreach ($x in $hc.Findings) { $all.Add($x) }
+        foreach ($e in $hc.Errors) { $inv.Errors.Add('HealthChecker-Import: ' + $e) }
+        if ($hc.Files -eq 0) { $inv.Errors.Add(('HealthChecker-Import: keine HealthChecker-*.xml in {0}' -f $hcFolder)) }
+        $extra.Add(@{ T = 'HealthChecker: rot/gelb markierte Zeilen'; N = 'HealthChecker'; R = $hc.Rows })
+    }
+
+    # one table over all sources, most severe first
+    $order = @{ 'Bestätigt' = 0; 'Verdacht' = 1; 'Ungeprüft' = 2; 'Info' = 3; 'Ausgeschlossen' = 4 }
+    $findings = New-Object System.Collections.Generic.List[object]
+    foreach ($level in 0..4) { foreach ($x in $all) { if ($order[$x.Status] -eq $level) { $findings.Add($x) } } }
+    $findings = $findings.ToArray()
+
+    Export-ExDiagReport -Inventory $inv -Finding $findings -OabMatrix $oabMatrix -ExtraSection $extra.ToArray() -OutputPath $OutputPath | Out-Null
     foreach ($e in $inv.Errors) { Write-ExDiagLog $e 'WARN' }
     return $findings
 }

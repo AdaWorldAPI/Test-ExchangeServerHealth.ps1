@@ -1,15 +1,30 @@
 # Exchange diagnostics
 
-This fork keeps the original `Test-ExchangeServerHealth.ps1` (Exchange 2010/2013, unmaintained upstream) and adds two PowerShell 5.1 modules for Exchange 2016 / 2019 / SE coexistence in the `ExDiag` folder:
+This fork extends `Test-ExchangeServerHealth.ps1` (unmaintained upstream) for Exchange 2016 / 2019 / SE and adds three PowerShell 5.1 modules for coexistence diagnostics in the `ExDiag` folder:
 
 | File | Purpose |
 |---|---|
 | `ExDiag/ExDiag.psm1` | Session setup (EMS, remote PowerShell, snap-in), inventory of endpoints, authentication methods, certificates, OAuth and federation, OAB assignment, consistency findings, HealthChecker wrapper, HTML report |
+| `ExDiag/ExHealth.psm1` | Runtime health (services, component states, health sets, queues, database copies, replication, MAPI) and import of HealthChecker results into the findings table |
 | `ExDiag/OabDiag.psm1` | Isolation of OAB generation failures (Event 17004) from event logs and AD checks, fixes with before/after snapshot and confirmation |
 
 Documentation (German): [ExDiag/README.md](ExDiag/README.md).
 
-The modules have not been run against an Exchange environment yet. Load them in a test environment first.
+## Changes to Test-ExchangeServerHealth.ps1 (V1.18)
+
+- Detects Exchange 2019 and Exchange SE (build 15.2.2562 and later).
+- Uses the Exchange cmdlets of the current session if present; otherwise loads the Exchange 2010 snap-in or the snap-in of Exchange 2013 and later.
+- Five additional report columns for servers running Exchange 2016 or later. Each value starts with Pass, Warn or Fail; Warn and Fail are added to the server summary and count as alerts.
+
+| Column | Check |
+|---|---|
+| Component State | `Get-ServerComponentState`: components that are not active (maintenance mode); ForwardSyncDaemon and ProvisioningRps are ignored |
+| Health Sets | `Get-HealthReport`: Managed Availability health sets that are not healthy |
+| Extended Protection | `ExtendedProtectionTokenChecking` of the front-end virtual directories, counted as Require / Allow / None; a mix or all None is a warning. The back-end site is not covered. |
+| IIS Certificate | days until the IIS-bound certificate with the shortest lifetime expires; warning at 60 days (`$certwarndays`) |
+| Auth Certificate | OAuth certificate from `Get-AuthConfig` present on the server and days until it expires |
+
+Neither the script changes nor the modules have been run against an Exchange environment yet. Run them in a test environment first.
 
 ---
 

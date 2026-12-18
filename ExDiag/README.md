@@ -1,13 +1,14 @@
 # ExDiag / OabDiag – Diagnose für die Koexistenz Exchange 2016 / SE
 
-Zwei PowerShell-Module (PS 5.1) im selben Ordner:
+Drei PowerShell-Module (PS 5.1) im selben Ordner:
 
 | Datei | Inhalt |
 |---|---|
 | `ExDiag.psm1` | Sitzung (EMS, Remote PowerShell, Snap-in), Inventar aller Server, Konsistenzbefunde, Aufruf des HealthChecker, HTML-Bericht |
+| `ExHealth.psm1` | Laufzeitzustand (Dienste, Komponenten, Health Sets, Warteschlangen, Datenbankkopien, Replikation, MAPI) und Import der HealthChecker-Ergebnisse |
 | `OabDiag.psm1` | Eingrenzung von OAB-Event 17004 über Events und AD-Prüfungen, Fix-Funktionen |
 
-**Stand:** Beide Module sind gegen keine Exchange-/AD-Umgebung gelaufen und nicht durch einen PowerShell-Parser geprüft. Erst im Testtenant laden.
+**Stand:** Die Module sind gegen keine Exchange-/AD-Umgebung gelaufen und nicht durch einen PowerShell-Parser geprüft. Erst im Testtenant laden.
 
 ## ExDiag – Inventar und Konsistenz
 
@@ -25,7 +26,9 @@ Ausgabe: `ExDiag-Report-*.html` (alle Tabellen in einer Datei), je Tabelle eine 
 | `-IncludeIisMetabase` | fragt IIS jedes Servers ab (langsamer); liefert Extended Protection und die Basic/Windows/Forms/OAuth/ADFS-Schalter |
 | `-SkipServerSecurity` | lässt die Registry-Abfrage (NTLM/LSA) per WinRM weg |
 | `-IncludeOabDeepDive`, `-Hours` | hängt `Invoke-OabDiagnostics` an |
-| `-HealthCheckerPath` | führt `HealthChecker.ps1` gegen alle Server aus und baut dessen HTML-Bericht |
+| `-IncludeRuntimeHealth`, `-SkipMapiTest` | hängt die Laufzeitprüfungen aus `ExHealth.psm1` an (H01–H07) |
+| `-HealthCheckerXmlPath` | liest vorhandene `HealthChecker-*.xml` aus einem Ordner ein, ohne HealthChecker zu starten |
+| `-HealthCheckerPath` | führt `HealthChecker.ps1` gegen alle Server aus, baut dessen HTML-Bericht und übernimmt die rot/gelb markierten Zeilen in die Befundtabelle |
 | `-CertWarnDays` | Schwelle für Zertifikatsablauf, Standard 60 |
 
 ### Was eingesammelt wird
@@ -67,7 +70,23 @@ Status wie in der OAB-Matrix, zusätzlich **Info**. `Get-ExDiagFinding` arbeitet
 
 ### HealthChecker
 
-`Invoke-ExDiagHealthChecker` startet das Skript nur mit gültiger Microsoft-Signatur. `-Download` holt die aktuelle Fassung von GitHub und fragt vorher nach. Die Ergebnisse des HealthChecker stehen in dessen eigenem HTML-Bericht; ExDiag wertet sie nicht aus und übernimmt sie nicht in die Befundtabelle.
+`Invoke-ExDiagHealthChecker` startet das Skript nur mit gültiger Microsoft-Signatur. `-Download` holt die aktuelle Fassung von GitHub und fragt vorher nach.
+
+`Import-ExHealthChecker -Path <Ordner>` liest je Server die neueste `HealthChecker-*.xml`. HealthChecker legt dort sein ausgewertetes Ergebnis ab; die Zeilen unter `HtmlServerValues['ServerDetails']` (Name, DetailValue, Class) sind dieselben, aus denen sein HTML-Bericht entsteht. Übernommen werden die Zeilen mit Class `Red` (Status „Bestätigt") und `Yellow` („Verdacht"), Id `HC`. Tabellenwerte werden nicht aufgelöst, dort steht ein Verweis auf den HealthChecker-Bericht. Die Struktur ist aus dem Quelltext von CSS-Exchange gelesen und nicht gegen eine echte XML geprüft; ändert Microsoft das Format, bleibt die Liste leer.
+
+### Laufzeitzustand (`ExHealth.psm1`)
+
+| Id | Prüfung | Quelle |
+|---|---|---|
+| H01 | erforderliche Dienste laufen | `Test-ServiceHealth` |
+| H02 | alle Komponenten aktiv, kein Wartungsmodus (ForwardSyncDaemon und ProvisioningRps ausgenommen) | `Get-ServerComponentState` |
+| H03 | alle Health Sets fehlerfrei | `Get-HealthReport` |
+| H04 | Warteschlangen unter der Schwelle und ohne Retry/Suspended | `Get-Queue` |
+| H05 | Datenbankkopien Mounted/Healthy, Copy- und Replay-Queue klein, Index in Ordnung | `Get-MailboxDatabaseCopyStatus` |
+| H06 | Replikationsprüfung der DAG-Mitglieder ohne Fehler | `Test-ReplicationHealth` |
+| H07 | MAPI-Anmeldung an allen eingebundenen Datenbanken | `Test-MAPIConnectivity` |
+
+Schwellen sind Parameter von `Get-ExHealthFinding` (`-QueueWarn 80`, `-QueueHigh 100`, `-CopyQueueWarn 8`, `-ReplayQueueWarn 100`). Verzögerte Kopien zählen bei der Replay-Queue nicht. `Get-ExHealthFinding` arbeitet nur auf den eingesammelten Daten.
 
 ### Grenzen von ExDiag
 
