@@ -61,6 +61,12 @@
         # Alter der neuesten OAB-Datei in Stunden, ab dem R17 „veraltet" meldet
         OabFileMaxAgeHours = 24
 
+        # Domain Controller, die die OAB-Eingrenzung abfragen darf (Eventlogs System und NTLM/Operational,
+        # Registry RestrictRemoteSam per WinRM, ACL-Vergleich per LDAP). Leer = kein DC wird abgefragt, die
+        # betroffenen Zeilen der Matrix bleiben „Ungeprüft". Der Parameter -DomainController hat Vorrang.
+        # Die DCs der Domäne werden nie selbst ermittelt und abgefragt.
+        DomainControllers = @()
+
         # Events: Role = Exchange (generierender Server) oder DC, Provider = Muster im Providernamen
         Events = @(
             @{ Role = 'Exchange'; Log = 'Application'; Ids = 17001, 17002, 17004;    Provider = 'Mailbox Assistants'; Topic = 'OAB-Generierung' }

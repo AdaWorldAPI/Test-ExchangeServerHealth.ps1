@@ -30,6 +30,7 @@ function Get-OabDiagConfig {
     $cfg = @{
         EventHours = 48
         OabFileMaxAgeHours = 24
+        DomainControllers = @()
         Events = $null
         Texts = @{}
     }
@@ -184,10 +185,11 @@ function Test-OabDiagDomainHeadAce {
 function Get-OabDiagContext {
     <#
     .SYNOPSIS
-        Collects OAB configuration, OABGen arbitration mailbox, generating server, AD account and DCs.
+        Collects OAB configuration, OABGen arbitration mailbox, generating server and AD account.
+        DomainControllers holds only the DCs named with -DomainController or in ExDiag.config.psd1.
     #>
     [CmdletBinding()]
-    param([string]$Sid)
+    param([string]$Sid, [string[]]$DomainController = @())
 
     Assert-OabDiagPrerequisite
     $oabs = @(Get-OfflineAddressBook)
@@ -223,7 +225,11 @@ function Get-OabDiagContext {
 
     $dom = Get-ADDomain
     $ctx.DomainDn = $dom.DistinguishedName
-    $ctx.DomainControllers = @((Get-ADDomainController -Filter *).HostName)
+    # Domain controllers are contacted only when named: parameter -DomainController, otherwise the list
+    # OabDiag.DomainControllers of ExDiag.config.psd1. The DCs of the domain are never enumerated and queried.
+    $dcList = @($DomainController | Where-Object { $_ })
+    if ($dcList.Count -eq 0) { $dcList = @((Get-OabDiagConfig).DomainControllers | Where-Object { $_ }) }
+    $ctx.DomainControllers = $dcList
 
     if ($ctx.ServerName) {
         try { $ctx.ExchangeDcs = @((Get-ExchangeServer -Identity $ctx.ServerName -Status).CurrentDomainControllers) } catch { }
@@ -276,7 +282,7 @@ function Get-OabDiagEvents {
     if ($IncludeSecurityLog) {
         $defs += @{ Role = 'Exchange'; Log = 'Security'; Ids = 4625; Provider = 'Security-Auditing'; Topic = 'Fehlgeschlagene Anmeldung' }
     }
-    $targets = @{ Exchange = @($ExchangeServer); DC = @($DomainController) }
+    $targets = @{ Exchange = @($ExchangeServer); DC = @($DomainController | Where-Object { $_ }) }
     $events  = New-Object System.Collections.Generic.List[object]
     $errors  = New-Object System.Collections.Generic.List[string]
     $failed  = @{}    # "Role|Log" of queries that could not be executed (not: returned no events)
@@ -289,8 +295,15 @@ function Get-OabDiagEvents {
         $byLog[$k].Add($d)
     }
 
+    $noDcNoted = $false
     foreach ($k in $byLog.Keys) {
         $role, $log = $k.Split('|')
+        # no computer named for this role: the log counts as not read, never as "no events"
+        if (@($targets[$role]).Count -eq 0) {
+            $failed[$k] = $true
+            if (-not $noDcNoted) { $errors.Add('DC-Eventlogs nicht gelesen: kein Domain Controller angegeben (-DomainController)'); $noDcNoted = $true }
+            continue
+        }
         $idMap = @{}
         foreach ($d in $byLog[$k]) { foreach ($id in $d.Ids) { $idMap[[int]$id] = $d } }
         foreach ($computer in $targets[$role]) {
@@ -552,7 +565,10 @@ function Get-OabDiagState {
             catch { $s.Errors.Add(('ACL von {0}: {1}' -f $dc, $_.Exception.Message)) }
         }
         if ($sddl.Count -ge 1) {
-            $s.AclConsistent = ($sddl.Count -eq 1)
+            # a comparison needs at least two DCs that answered
+            $answered = 0
+            foreach ($k in $sddl.Keys) { $answered += $sddl[$k].Count }
+            if ($answered -ge 2) { $s.AclConsistent = ($sddl.Count -eq 1) }
             $parts = New-Object System.Collections.Generic.List[string]
             foreach ($k in $sddl.Keys) { $parts.Add(($sddl[$k] -join '+')) }
             $s.AclDetail = 'Varianten: ' + ($parts -join ' | ') + '; Exchange nutzt: ' + ($Context.ExchangeDcs -join ', ')
@@ -579,7 +595,7 @@ function Get-OabDiagState {
                 if (-not $allowed -and $r.AuditOnly -ne 1) { $restricted = $true }
             }
             if ($reg.Count -gt 0) { $s.SamRestricted = $restricted; $s.SamDetail = $detail -join ' | ' }
-            if ($reg.Count -lt @($Context.DomainControllers).Count) { $s.Errors.Add('RestrictRemoteSAM: nicht alle DCs per Remoting erreichbar') }
+            if ($reg.Count -lt @($Context.DomainControllers).Count) { $s.Errors.Add('RestrictRemoteSAM: nicht alle angegebenen DCs per Remoting erreichbar') }
         } catch { $s.Errors.Add('RestrictRemoteSAM: ' + $_.Exception.Message) }
     }
 
@@ -739,7 +755,7 @@ function Get-OabDiagRule {
                if ($s.SamRestricted -and $s.Sam16965 -gt 0) { return New-OabDiagResult 'Bestätigt' ('{0} Ablehnungs-Events; {1}' -f $s.Sam16965, $s.SamDetail) }
                if ($s.SamRestricted) { return New-OabDiagResult 'Verdacht' ('Richtlinie schließt Exchange aus, keine Events im Zeitraum; ' + $s.SamDetail) }
                if ($s.Sam16965 -gt 0) { return New-OabDiagResult 'Verdacht' ('{0} Ablehnungs-Events auf DCs, Richtlinie nicht ausgewertet' -f $s.Sam16965) }
-               if ($null -eq $s.SamRestricted) { return New-OabDiagResult 'Ungeprüft' 'Registry der DCs nicht gelesen' }
+               if ($null -eq $s.SamRestricted) { return New-OabDiagResult 'Ungeprüft' 'Registry der DCs nicht gelesen (kein DC angegeben, -SkipDcRegistry oder nicht erreichbar)' }
                return New-OabDiagResult 'Ausgeschlossen' $s.SamDetail } }
 
         @{ Id = 'R12'; Bereich = 'Replikation'; Hypothese = 'ACL des Kontos ist nicht auf allen DCs identisch'; DependsOn = 'R04'
@@ -747,7 +763,7 @@ function Get-OabDiagRule {
            TS   = 'repadmin /showobjmeta * "<UserDn>"; repadmin /replsummary'
            Fix  = 'manuell: repadmin /syncall /AdeP, Replikationsfehler beheben'
            Test = { param($s)
-               if ($null -eq $s.AclConsistent) { return New-OabDiagResult 'Ungeprüft' '' }
+               if ($null -eq $s.AclConsistent) { return New-OabDiagResult 'Ungeprüft' 'Vergleich braucht mindestens zwei mit -DomainController angegebene DCs' }
                if (-not $s.AclConsistent) { return New-OabDiagResult 'Bestätigt' $s.AclDetail }
                return New-OabDiagResult 'Ausgeschlossen' $s.AclDetail } }
 
@@ -844,6 +860,9 @@ function Invoke-OabDiagnostics {
         [int]$Hours = (Get-OabDiagConfig).EventHours,
         [string]$OutputPath = (Join-Path $env:TEMP 'OabDiag'),
         [string]$Sid,
+        # Domain controllers that may be contacted (event logs, RestrictRemoteSAM registry, ACL comparison).
+        # Default: none, or the list OabDiag.DomainControllers of ExDiag.config.psd1.
+        [string[]]$DomainController = @(),
         [switch]$IncludeSecurityLog,
         [switch]$SkipDcRegistry,
         [switch]$SkipAuthz
@@ -852,9 +871,13 @@ function Invoke-OabDiagnostics {
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 
     Write-OabDiagLog 'Kontext ermitteln'
-    $ctx = Get-OabDiagContext -Sid $Sid
+    $ctx = Get-OabDiagContext -Sid $Sid -DomainController $DomainController
     if (-not $ctx.ServerName) { throw 'Keine OABGen-Arbitration-Mailbox gefunden.' }
     Write-OabDiagLog ('Generierender Server: {0}, Konto: {1}' -f $ctx.ServerName, $ctx.UserSam)
+    if (@($ctx.DomainControllers).Count -eq 0) {
+        Write-OabDiagLog ('Kein Domain Controller angegeben: DC-Eventlogs, RestrictRemoteSAM und ACL-Vergleich bleiben ungeprüft. Exchange nutzt derzeit: {0}' -f ($ctx.ExchangeDcs -join ', ')) 'WARN'
+    }
+    else { Write-OabDiagLog ('Abgefragte Domain Controller: {0}' -f ($ctx.DomainControllers -join ', ')) }
 
     Write-OabDiagLog ('Events der letzten {0} Stunden einsammeln' -f $Hours)
     $ev = Get-OabDiagEvents -ExchangeServer $ctx.ServerName -DomainController $ctx.DomainControllers -Hours $Hours -IncludeSecurityLog:$IncludeSecurityLog

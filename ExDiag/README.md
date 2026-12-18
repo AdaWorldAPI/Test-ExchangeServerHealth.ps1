@@ -48,7 +48,7 @@ Ausgabe: `ExDiag-Report-*.html` (alle Tabellen in einer Datei), je Tabelle eine 
 | `-SessionMethod Auto/Existing/Remote/SnapIn`, `-Server` | Auto nimmt vorhandene Cmdlets, sonst Remote PowerShell (Kerberos), sonst das Snap-in. Das Snap-in umgeht RBAC und ist nur der Ausweg, wenn Remote PowerShell nicht geht. |
 | `-IncludeIisMetabase` | fragt IIS jedes Servers ab (langsamer); liefert Extended Protection, die Basic/Windows/Forms/OAuth/ADFS-Schalter und per WinRM die IIS-Sites mit Bindings und gebundenem Zertifikat (F21–F23) |
 | `-SkipServerSecurity` | lässt die Registry-Abfrage (NTLM/LSA) per WinRM weg |
-| `-IncludeOabDeepDive`, `-Hours` | hängt `Invoke-OabDiagnostics` an |
+| `-IncludeOabDeepDive`, `-Hours`, `-OabDomainController` | hängt `Invoke-OabDiagnostics` an; DCs werden nur abgefragt, wenn sie mit `-OabDomainController` oder in der Konfiguration genannt sind |
 | `-IncludeRuntimeHealth`, `-SkipMapiTest` | hängt die Laufzeitprüfungen aus `ExHealth.psm1` an (H01–H08) |
 | `-HealthCheckerXmlPath` | liest vorhandene `HealthChecker-*.xml` aus einem Ordner ein, ohne HealthChecker zu starten |
 | `-HealthCheckerPath` | führt `HealthChecker.ps1` gegen alle Server aus, baut dessen HTML-Bericht und übernimmt die rot/gelb markierten Zeilen in die Befundtabelle |
@@ -184,8 +184,17 @@ PowerShell-Modul für PS 5.1. Es sammelt Events und Zustände ein, wertet sie ü
 ## Voraussetzungen
 
 - Exchange Management Shell auf einem Exchange-Server, RSAT-Modul `ActiveDirectory`
-- Leserechte auf Exchange-Konfiguration, AD-ACLs und Eventlogs (Exchange-Server und DCs)
-- WinRM zu den DCs (Registry-Abfrage) und zum generierenden Server (Bootzeit, OAB-Dateien)
+- Leserechte auf Exchange-Konfiguration, AD-ACLs und Eventlogs des generierenden Exchange-Servers
+- WinRM zum generierenden Server (Bootzeit, OAB-Dateien)
+- nur mit `-DomainController`: Leserechte auf die Eventlogs und WinRM (Registry-Abfrage) der dort genannten DCs
+
+### Domain Controller
+
+Die OAB-Eingrenzung fragt von sich aus keinen Domain Controller ab und ermittelt auch nicht die DCs der Domäne. Abgefragt werden nur DCs, die ausdrücklich genannt sind: mit `Invoke-OabDiagnostics -DomainController <DC1>,<DC2>`, im Gesamtlauf mit `Invoke-ExDiagnostics -OabDomainController <DC1>,<DC2>`, oder fest in `ExDiag.config.psd1` unter `OabDiag.DomainControllers`. Der Parameter hat Vorrang vor der Konfiguration.
+
+Je genanntem DC: Eventlogs System und NTLM/Operational per RPC (`Get-WinEvent -ComputerName`), Registrywert `RestrictRemoteSam` per WinRM (`-SkipDcRegistry` lässt das weg), ACL des Arbitration-Kontos per LDAP. Für den ACL-Vergleich (R12) braucht es mindestens zwei DCs.
+
+Ohne Angabe bleiben die Zeilen zu Remote SAM (R11), ACL-Replikation (R12) und die Eventauswertung der DC-Seite „Ungeprüft". Der Lauf nennt dabei die DCs, die der generierende Exchange-Server gerade verwendet; das sind die sinnvollen Kandidaten für `-DomainController`.
 - Datei ist UTF-8 mit BOM gespeichert; so bleiben Umlaute in PS 5.1 erhalten
 
 ## Ablauf
@@ -206,8 +215,8 @@ Schalter: `-Sid` (SID aus dem Event vorgeben), `-IncludeSecurityLog` (4625 vom E
 | Funktion | Zweck | Ändert etwas |
 |---|---|---|
 | `Invoke-OabDiagnostics` | Gesamtlauf: Kontext → Events → Prüfungen → Matrix | nein |
-| `Get-OabDiagContext` | OABs, OABGen-Mailbox, generierender Server, Konto, DCs | nein |
-| `Get-OabDiagEvents` | Events von Exchange-Server und DCs, eine Abfrage je Rechner und Log | nein |
+| `Get-OabDiagContext` | OABs, OABGen-Mailbox, generierender Server, Konto, die ausdrücklich genannten DCs | nein |
+| `Get-OabDiagEvents` | Events vom generierenden Exchange-Server und von den genannten DCs, eine Abfrage je Rechner und Log | nein |
 | `Get-OabDiagState` | alle Prüfungen, Ergebnis als flache Hashtable (`$null` = nicht geprüft) | nein |
 | `Get-OabDiagMatrix` | Regelauswertung auf dem Zustand; ohne Umgebung testbar | nein |
 | `Test-OabDiagAuthz` | ruft `AuthzInitializeContextFromSid` direkt auf (derselbe Aufruf wie im Event) | nein |
