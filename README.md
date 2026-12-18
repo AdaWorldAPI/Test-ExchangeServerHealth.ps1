@@ -1,3 +1,18 @@
+# Exchange diagnostics
+
+This fork keeps the original `Test-ExchangeServerHealth.ps1` (Exchange 2010/2013, unmaintained upstream) and adds two PowerShell 5.1 modules for Exchange 2016 / 2019 / SE coexistence in the `ExDiag` folder:
+
+| File | Purpose |
+|---|---|
+| `ExDiag/ExDiag.psm1` | Session setup (EMS, remote PowerShell, snap-in), inventory of endpoints, authentication methods, certificates, OAuth and federation, OAB assignment, consistency findings, HealthChecker wrapper, HTML report |
+| `ExDiag/OabDiag.psm1` | Isolation of OAB generation failures (Event 17004) from event logs and AD checks, fixes with before/after snapshot and confirmation |
+
+Documentation (German): [ExDiag/README.md](ExDiag/README.md).
+
+The modules have not been run against an Exchange environment yet. Load them in a test environment first.
+
+---
+
 # Test-ExchangeServerHealth.ps1
 PowerShell script to generate a report of the health of an Exchange Server 2010/2013 environment.
 
