@@ -762,7 +762,7 @@ function Get-OabDiagRule {
 
         @{ Id = 'R14'; Bereich = 'Authentifizierung'; Hypothese = 'NTLM wird blockiert (betrifft auch Anmeldeaufforderungen bei versionsübergreifendem Zugriff)'; DependsOn = ''
            Logs = 'Exchange/DC: Microsoft-Windows-NTLM/Operational 4001-4004'
-           TS   = 'Get-ItemProperty HKLM:\SYSTEM\CurrentControlSet\Control\Lsa\MSV1_0 | fl Restrict*; LmCompatibilityLevel 2016 gegen SE vergleichen'
+           TS   = 'Get-ItemProperty HKLM:\SYSTEM\CurrentControlSet\Control\Lsa\MSV1_0 | fl Restrict*; LmCompatibilityLevel 2016 gegen SE vergleichen; Find-CBTExposure.ps1 (github.com/jahube/RC4-KerberosAudit); am Client Get-OutlookGPOAudit.ps1 (github.com/jahube/GPO_Report_Outlook)'
            Fix  = 'manuell per GPO: NTLM-Ausnahmen bzw. einheitliche Richtlinie'
            Test = { param($s)
                if ($s.NtlmBlockEvents -gt 0) { return New-OabDiagResult 'Verdacht' ('{0} Block-Events' -f $s.NtlmBlockEvents) }

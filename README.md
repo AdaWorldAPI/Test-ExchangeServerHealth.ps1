@@ -120,6 +120,18 @@ $success = "Erfolgreich"
 | IIS Certificate | Tage bis zum Ablauf des an IIS gebundenen Zertifikats mit der kürzesten Laufzeit; Warnung ab 60 Tagen (`$certwarndays`) |
 | Auth Certificate | OAuth-Zertifikat aus `Get-AuthConfig` auf dem Server vorhanden, Tage bis zum Ablauf |
 
+## Verwandte Werkzeuge
+
+Eigene Repos, auf die die Befunde und die Doku verweisen. Sie werden nicht mit heruntergeladen.
+
+| Repo | Inhalt | Bezug |
+|---|---|---|
+| [RC4-KerberosAudit](https://github.com/jahube/RC4-KerberosAudit) | `Find-CBTExposure.ps1`: Channel-Binding-Erzwingung, IIS-Sites mit Windows-Authentifizierung, TLS-Terminierung am Load Balancer. `Invoke-RC4Audit.ps1`: Kerberos-RC4/AES, SMB- und LDAP-Signierung, NTLM | Befunde F02, F03, F16 und R14; Anmeldeaufforderungen in der Koexistenz |
+| [GPO_Report_Outlook](https://github.com/jahube/GPO_Report_Outlook) | `Get-OutlookGPOAudit.ps1`: Outlook-GPO- und Registry-Einstellungen am Client (Autodiscover, RPC-Proxy, Modern Auth, MAPI/HTTP, Proxy/WPAD) | Client-Seite zu F02 und R14 |
+| [Exchange-MessageTracking-GUI](https://github.com/jahube/Exchange-MessageTracking-GUI) | Oberfläche für `Get-MessageTrackingLog` über alle Transportserver mit CSV-Export | Nachrichtenfluss zu H04 |
+| [Hybrid-ExchangeTools](https://github.com/jahube/Hybrid-ExchangeTools) | RemoteMailbox-Cmdlets per AD-Emulation, Graph-Lizenzfehler und Proxyadress-Konflikte, Rollback-Journal | Hybridbetrieb; kein Befund verweist darauf |
+| [Oauth](https://github.com/jahube/Oauth) | `Loader.PS1`: Vorlage für die Einzeiler in [Loader.PS1](Loader.PS1) | Schnellstart |
+
 ## Herkunft und Lizenz
 
 Originalskript von Paul Cunningham mit Beiträgen von Chris Brown, Ingmar Brückner, John A. Eppright, Jonas Borelius, Thomas Helmdach, Bruce McKay, Tony Holdgate, Ryan und @andrewcr7; Quelle: https://github.com/cunninghamp/Test-ExchangeServerHealth.ps1. MIT-Lizenz, siehe [LICENSE](LICENSE).

@@ -297,7 +297,7 @@ function Get-ExHealthFinding {
         if ($r.MessageCount -ge $QueueHigh) { $high = $true }
     }
     $st = 'Ausgeschlossen'; if ($warn.Count -gt 0) { $st = 'Verdacht' }; if ($high) { $st = 'Bestätigt' }
-    $f.Add((New-ExHealthFinding 'H04' 'Transport' ('Warteschlangen unter {0} Nachrichten und ohne Retry' -f $QueueWarn) $st ($warn -join ' ## ') 'Get-Queue -Server <Server> | ft Identity,Status,MessageCount,LastError' 'manuell: Retry-Queue, Ursache laut LastError' 'Message Tracking, Protokolle unter TransportRoles\Logs'))
+    $f.Add((New-ExHealthFinding 'H04' 'Transport' ('Warteschlangen unter {0} Nachrichten und ohne Retry' -f $QueueWarn) $st ($warn -join ' ## ') 'Get-Queue -Server <Server> | ft Identity,Status,MessageCount,LastError' 'manuell: Retry-Queue, Ursache laut LastError' 'Message Tracking (GUI: github.com/jahube/Exchange-MessageTracking-GUI), Protokolle unter TransportRoles\Logs'))
 
     # H05 database copies
     $bad  = New-Object System.Collections.Generic.List[string]

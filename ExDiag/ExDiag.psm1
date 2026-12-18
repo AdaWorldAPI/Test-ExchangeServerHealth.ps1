@@ -604,11 +604,11 @@ function Get-ExDiagFinding {
     $st = 'Ausgeschlossen'; if ($hostDiff.Count -gt 0) { $st = 'Bestätigt' }
     $f.Add((New-ExDiagFinding 'F01' 'Endpunkte' 'Hostnamen je Protokoll auf allen Servern gleich' $st ($hostDiff -join ' ## ') $ts 'manuell: Set-<Protokoll>VirtualDirectory -InternalUrl/-ExternalUrl; Set-ClientAccessService -AutoDiscoverServiceInternalUri' 'IIS-Log, HttpProxy-Logs'))
     $st = 'Ausgeschlossen'; if ($authDiff.Count -gt 0) { $st = 'Bestätigt' }
-    $f.Add((New-ExDiagFinding 'F02' 'Authentifizierung' 'Authentifizierungsmethoden je Protokoll auf allen Servern gleich' $st ($authDiff -join ' ## ') $ts 'manuell: Set-<Protokoll>VirtualDirectory -IISAuthenticationMethods/-InternalAuthenticationMethods; Set-OutlookAnywhere' 'IIS-Log (401-Substatus), Security 4625'))
+    $f.Add((New-ExDiagFinding 'F02' 'Authentifizierung' 'Authentifizierungsmethoden je Protokoll auf allen Servern gleich' $st ($authDiff -join ' ## ') ($ts + '; Client-Seite: Get-OutlookGPOAudit.ps1 (github.com/jahube/GPO_Report_Outlook); Channel Binding hinter Load Balancer: Find-CBTExposure.ps1 (github.com/jahube/RC4-KerberosAudit)') 'manuell: Set-<Protokoll>VirtualDirectory -IISAuthenticationMethods/-InternalAuthenticationMethods; Set-OutlookAnywhere' 'IIS-Log (401-Substatus), Security 4625'))
     $st = 'Ungeprüft'; $b = 'nur mit -IncludeIisMetabase'
     if ($epSeen) { $st = 'Ausgeschlossen'; $b = '' }
     if ($epDiff.Count -gt 0) { $st = 'Bestätigt'; $b = $epDiff -join ' ## ' }
-    $f.Add((New-ExDiagFinding 'F03' 'Authentifizierung' 'Extended Protection je Protokoll auf allen Servern gleich' $st $b 'ExchangeExtendedProtectionManagement.ps1 -ShowExtendedProtection' 'manuell: ExchangeExtendedProtectionManagement.ps1 (einheitlich für alle Server)' 'IIS-Log, HealthChecker'))
+    $f.Add((New-ExDiagFinding 'F03' 'Authentifizierung' 'Extended Protection je Protokoll auf allen Servern gleich' $st $b 'ExchangeExtendedProtectionManagement.ps1 -ShowExtendedProtection; Channel Binding auf HTTP.sys-Ebene: Find-CBTExposure.ps1 (github.com/jahube/RC4-KerberosAudit)' 'manuell: ExchangeExtendedProtectionManagement.ps1 (einheitlich für alle Server)' 'IIS-Log, HealthChecker'))
     $st = 'Ungeprüft'; $b = 'nur mit -IncludeIisMetabase'
     if ($epSeen) { $st = 'Ausgeschlossen'; $b = '' }
     if ($swDiff.Count -gt 0) { $st = 'Bestätigt'; $b = $swDiff -join ' ## ' }
@@ -762,7 +762,7 @@ function Get-ExDiagFinding {
         $st = 'Ausgeschlossen'; $b = Format-ExDiagGroup $g
         if ($g.Count -gt 1) { $st = 'Verdacht' }
     }
-    $f.Add((New-ExDiagFinding 'F16' 'Authentifizierung' 'NTLM-/LSA-Einstellungen auf allen Servern gleich' $st $b 'Get-ItemProperty HKLM:\SYSTEM\CurrentControlSet\Control\Lsa, ...\Lsa\MSV1_0 (je Server); gpresult /h' 'manuell per GPO' 'Microsoft-Windows-NTLM/Operational 4001-4004, 8001-8004'))
+    $f.Add((New-ExDiagFinding 'F16' 'Authentifizierung' 'NTLM-/LSA-Einstellungen auf allen Servern gleich' $st $b 'Get-ItemProperty HKLM:\SYSTEM\CurrentControlSet\Control\Lsa, ...\Lsa\MSV1_0 (je Server); gpresult /h; Invoke-RC4Audit.ps1 -Mode Readiness (github.com/jahube/RC4-KerberosAudit)' 'manuell per GPO' 'Microsoft-Windows-NTLM/Operational 4001-4004, 8001-8004'))
 
     # --- SPN / ASA ---
     $withSpn = New-Object System.Collections.Generic.List[string]
