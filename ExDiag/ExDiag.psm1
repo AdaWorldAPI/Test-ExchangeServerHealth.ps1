@@ -104,12 +104,15 @@ function New-ExDiagFinding {
 
 function Save-ExDiagSnapshot {
     param([string]$BackupPath, [string]$Action, [ValidateSet('before', 'after')][string]$Stage, $Data)
-    if (-not (Test-Path $BackupPath)) { New-Item -ItemType Directory -Path $BackupPath -Force | Out-Null }
+    # A failed snapshot must stop the calling fix: every step is terminating.
+    if (-not (Test-Path $BackupPath)) { New-Item -ItemType Directory -Path $BackupPath -Force -ErrorAction Stop | Out-Null }
     $file = Join-Path $BackupPath ('{0}_{1}.json' -f $Action, $Stage)
-    [ordered]@{
+    $json = [ordered]@{
         Action = $Action; Stage = $Stage; Time = (Get-Date).ToString('s')
         Operator = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name; Data = $Data
-    } | ConvertTo-Json -Depth 6 | Set-Content -Path $file -Encoding UTF8
+    } | ConvertTo-Json -Depth 6
+    Set-Content -Path $file -Value $json -Encoding UTF8 -ErrorAction Stop
+    if (-not (Test-Path $file) -or (Get-Item $file -ErrorAction Stop).Length -eq 0) { throw ('Snapshot konnte nicht geschrieben werden: {0}' -f $file) }
     Write-ExDiagLog ('Snapshot ({0}) geschrieben: {1}' -f $Stage, $file)
     return $file
 }

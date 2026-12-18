@@ -56,7 +56,8 @@ function Save-OabDiagSnapshot {
         [Parameter(Mandatory)][ValidateSet('before', 'after')][string]$Stage,
         [Parameter(Mandatory)]$Data
     )
-    if (-not (Test-Path $BackupPath)) { New-Item -ItemType Directory -Path $BackupPath -Force | Out-Null }
+    # A failed snapshot must stop the calling fix: every step is terminating.
+    if (-not (Test-Path $BackupPath)) { New-Item -ItemType Directory -Path $BackupPath -Force -ErrorAction Stop | Out-Null }
     $file = Join-Path $BackupPath ('{0}_{1}.json' -f $Action, $Stage)
     $envelope = [ordered]@{
         Action   = $Action
@@ -66,7 +67,9 @@ function Save-OabDiagSnapshot {
         Computer = $env:COMPUTERNAME
         Data     = $Data
     }
-    $envelope | ConvertTo-Json -Depth 6 | Set-Content -Path $file -Encoding UTF8
+    $json = $envelope | ConvertTo-Json -Depth 6
+    Set-Content -Path $file -Value $json -Encoding UTF8 -ErrorAction Stop
+    if (-not (Test-Path $file) -or (Get-Item $file -ErrorAction Stop).Length -eq 0) { throw ('Snapshot konnte nicht geschrieben werden: {0}' -f $file) }
     Write-OabDiagLog ('Snapshot ({0}) geschrieben: {1}' -f $Stage, $file)
     return $file
 }
@@ -235,6 +238,7 @@ function Get-OabDiagEvents {
     $targets = @{ Exchange = @($ExchangeServer); DC = @($DomainController) }
     $events  = New-Object System.Collections.Generic.List[object]
     $errors  = New-Object System.Collections.Generic.List[string]
+    $failed  = @{}    # "Role|Log" of queries that could not be executed (not: returned no events)
 
     # group definitions per role+log -> one Get-WinEvent call per computer and log
     $byLog = @{}
@@ -257,21 +261,28 @@ function Get-OabDiagEvents {
             catch {
                 if ($_.Exception.Message -notmatch 'No events were found|Es wurden keine Ereignisse') {
                     $errors.Add(('{0} / {1}: {2}' -f $computer, $log, $_.Exception.Message))
+                    $failed[$k] = $true
                 }
             }
             foreach ($e in $raw) {
                 $d = $idMap[[int]$e.Id]
                 if ($e.ProviderName -notmatch $d.Provider) { continue }
                 $msg = [string]$e.Message
+                # OAB identity from the full text, so that success and failure can be matched per OAB
+                $oabGuid = ''; $oabName = ''
+                if ($d.Topic -eq 'OAB-Generierung') {
+                    if ($msg -match '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}') { $oabGuid = $Matches[0].ToLower() }
+                    if ($msg -match '"\\?([^"]+)"') { $oabName = $Matches[1].ToLower() }
+                }
                 if ($msg.Length -gt 400) { $msg = $msg.Substring(0, 400) }
                 $events.Add([pscustomobject]@{
                     Role = $role; Computer = $computer; Log = $log; Id = [int]$e.Id; Provider = $e.ProviderName
-                    Topic = $d.Topic; Time = $e.TimeCreated; Message = $msg
+                    Topic = $d.Topic; Time = $e.TimeCreated; OabGuid = $oabGuid; OabName = $oabName; Message = $msg
                 })
             }
         }
     }
-    return [pscustomobject]@{ Start = $start; Events = $events; Errors = $errors }
+    return [pscustomobject]@{ Start = $start; Events = $events; Errors = $errors; Failed = $failed }
 }
 
 function Get-OabDiagEventSummary {
@@ -371,6 +382,7 @@ function Get-OabDiagState {
         OabGenCount = $Context.OabGenCount; DbMounted = $Context.DbMounted; Server = $Context.ServerName
         UserDn = $Context.UserDn; UserSid = $Context.UserSid; EventSid = $Context.EventSid; SidMatches = $null
         Last17004 = $null; Last17002 = $null; Count17004 = 0
+        ActiveFailureCount = 0; ActiveFailures = ''; AppLogFailed = $false; ConnLogFailed = $false; NtlmLogFailed = $false
         UserInheritance = $null; UserAdminCount = $null; UserAllowAce = $null; UserAllowBy = ''; UserDenyAce = $null; UserDenyBy = ''
         ParentInheritance = $null; DomainAce = $null
         ServerInWaag = $null; ServerInPreW2k = $null; WaagHasAuthUsers = $null; PreW2kHasAuthUsers = $null
@@ -398,6 +410,40 @@ function Get-OabDiagState {
         if ($sum.ContainsKey($k)) { $s.NtlmBlockEvents += $sum[$k].Count }
     }
     if ($sum.ContainsKey('Exchange|4')) { $s.KerberosEvents = $sum['Exchange|4'].Count }
+
+    # which event queries could not be executed
+    $failedQueries = @{}
+    $fq = $EventData.PSObject.Properties['Failed']
+    if ($fq -and $fq.Value) { $failedQueries = $fq.Value }
+    foreach ($k in $failedQueries.Keys) {
+        if ($k -eq 'Exchange|Application') { $s.AppLogFailed = $true }
+        if ($k -eq 'Exchange|Application' -or $k -eq 'Exchange|System' -or $k -eq 'DC|System') { $s.ConnLogFailed = $true }
+        if ($k -like '*NTLM*') { $s.NtlmLogFailed = $true }
+    }
+
+    # failures per OAB: a failure counts as resolved only by a later success of the same OAB (GUID or name)
+    $failByOab = @{}; $okByGuid = @{}; $okByName = @{}
+    foreach ($e in $EventData.Events) {
+        if ($e.Role -ne 'Exchange') { continue }
+        if ($e.Id -eq 17002) {
+            if ($e.OabGuid -and (-not $okByGuid.ContainsKey($e.OabGuid) -or $e.Time -gt $okByGuid[$e.OabGuid])) { $okByGuid[$e.OabGuid] = $e.Time }
+            if ($e.OabName -and (-not $okByName.ContainsKey($e.OabName) -or $e.Time -gt $okByName[$e.OabName])) { $okByName[$e.OabName] = $e.Time }
+            continue
+        }
+        if ($e.Id -ne 17004) { continue }
+        $key = $e.OabGuid + '|' + $e.OabName
+        if (-not $failByOab.ContainsKey($key) -or $e.Time -gt $failByOab[$key].Time) { $failByOab[$key] = $e }
+    }
+    $active = New-Object System.Collections.Generic.List[string]
+    foreach ($key in $failByOab.Keys) {
+        $e = $failByOab[$key]
+        $resolved = $false
+        if ($e.OabGuid -and $okByGuid.ContainsKey($e.OabGuid) -and $okByGuid[$e.OabGuid] -gt $e.Time) { $resolved = $true }
+        if ($e.OabName -and $okByName.ContainsKey($e.OabName) -and $okByName[$e.OabName] -gt $e.Time) { $resolved = $true }
+        if (-not $resolved) { $active.Add(('{0} (zuletzt {1:dd.MM. HH:mm})' -f $e.OabName, $e.Time)) }
+    }
+    $s.ActiveFailureCount = $active.Count
+    $s.ActiveFailures = $active -join '; '
 
     # SID from the newest 17004 if not given
     if (-not $s.EventSid) {
@@ -554,9 +600,10 @@ function Get-OabDiagRule {
            TS   = 'Get-OabDiagEvents; letztes 17004 gegen letztes 17002 vergleichen'
            Fix  = '-'
            Test = { param($s)
+               if ($s.AppLogFailed -and $null -eq $s.Last17004) { return New-OabDiagResult 'Ungeprüft' 'Application-Log des generierenden Servers nicht lesbar' }
                if ($null -eq $s.Last17004) { return New-OabDiagResult 'Ausgeschlossen' 'kein 17004 im Zeitraum' }
-               if ($s.Last17002 -and $s.Last17002 -gt $s.Last17004) { return New-OabDiagResult 'Ausgeschlossen' ('behoben: 17002 um {0:dd.MM. HH:mm} nach letztem 17004' -f $s.Last17002) }
-               return New-OabDiagResult 'Bestätigt' ('{0}x 17004, zuletzt {1:dd.MM. HH:mm}' -f $s.Count17004, $s.Last17004) } }
+               if ($s.ActiveFailureCount -eq 0) { return New-OabDiagResult 'Ausgeschlossen' 'behoben: je betroffenem OAB ein späteres 17002' }
+               return New-OabDiagResult 'Bestätigt' ('{0}x 17004; ohne späteres 17002 desselben OAB: {1}' -f $s.Count17004, $s.ActiveFailures) } }
 
         @{ Id = 'R02'; Bereich = 'Zuordnung'; Hypothese = 'SID im Event gehört nicht zum OABGen-Arbitration-Konto'; DependsOn = 'R01'
            Logs = 'Exchange: Application 17004 (SID im Text)'
@@ -669,6 +716,7 @@ function Get-OabDiagRule {
            Fix  = 'manuell: Test-ComputerSecureChannel -Repair, DNS/Standort prüfen'
            Test = { param($s)
                if ($s.ConnectivityEvents -gt 0) { return New-OabDiagResult 'Verdacht' $s.ConnectivityDetail }
+               if ($s.ConnLogFailed) { return New-OabDiagResult 'Ungeprüft' 'mindestens ein Eventlog nicht lesbar' }
                return New-OabDiagResult 'Ausgeschlossen' 'keine passenden Events' } }
 
         @{ Id = 'R14'; Bereich = 'Authentifizierung'; Hypothese = 'NTLM wird blockiert (betrifft auch Anmeldeaufforderungen bei versionsübergreifendem Zugriff)'; DependsOn = ''
@@ -677,6 +725,7 @@ function Get-OabDiagRule {
            Fix  = 'manuell per GPO: NTLM-Ausnahmen bzw. einheitliche Richtlinie'
            Test = { param($s)
                if ($s.NtlmBlockEvents -gt 0) { return New-OabDiagResult 'Verdacht' ('{0} Block-Events' -f $s.NtlmBlockEvents) }
+               if ($s.NtlmLogFailed) { return New-OabDiagResult 'Ungeprüft' 'NTLM-Operational-Log nicht lesbar' }
                return New-OabDiagResult 'Ausgeschlossen' 'keine Block-Events (Log muss aktiv sein)' } }
 
         @{ Id = 'R15'; Bereich = 'Repro'; Hypothese = 'AuthzInitializeContextFromSid schlägt außerhalb von Exchange fehl'; DependsOn = 'R01'
