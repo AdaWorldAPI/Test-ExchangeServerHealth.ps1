@@ -530,7 +530,7 @@ function Get-ExDiagClientProtocol {
                 ExternalConnectionSettings = Join-ExDiagValue (Read-ExDiagProp $x 'ExternalConnectionSettings')
                 ConnectionHosts = (@($hosts.Keys) -join ',')
                 LoginType = [string](Read-ExDiagProp $x 'LoginType')
-                CertState = ''; CertThumbprint = ''; CertSource = ''; CertDaysLeft = $null; CertSubject = ''; CertDomains = ''; CertCandidates = ''
+                CertState = ''; CertThumbprint = ''; CertSource = ''; CertDaysLeft = $null; CertSubject = ''; CertDomains = ''; CertCandidates = ''; CertValidCount = 0; CertPublicCount = 0; CertUnclearCount = 0
             })
         }
     }
@@ -544,11 +544,14 @@ function Resolve-ExDiagProtocolCertificate {
     .DESCRIPTION
         CertState:
           'Zertifikat mit Dienst'                         exactly one certificate carries the name and has the service
-          'Mehrdeutig - Dienstauswahl nicht verifiziert'  several such certificates; which one the service uses is not known
+          'abgelaufen, neues gleichnamiges aktiviert'     an expired and exactly one valid certificate carry name and service
+          'mehrere gültige gleichnamige Zertifikate'      several valid certificates carry name and service
+          'kein gültiges Zertifikat, alle abgelaufen'     every certificate with name and service is expired
           'Name passt, Dienst nicht zugewiesen'           the name is found only on certificates without the service
           'kein Zertifikat für den Namen'
         CertCandidates lists every matching certificate. CertThumbprint, CertSource, CertDaysLeft and CertDomains
-        are filled only when exactly one certificate is eligible.
+        are filled when exactly one valid certificate is eligible. CertValidCount counts the valid eligible
+        certificates, CertPublicCount those of a public CA, CertUnclearCount those whose source does not tell.
     #>
     param($ProtocolRows, $CertificateRows)
     $byServer = @{}
@@ -570,23 +573,38 @@ function Resolve-ExDiagProtocolCertificate {
             $nameOnly.Add($c)
         }
         $eligible = $withService
-        if ($withService.Count -eq 1) { $r.CertState = 'Zertifikat mit Dienst' }
-        if ($withService.Count -gt 1) { $r.CertState = 'Mehrdeutig - Dienstauswahl nicht verifiziert' }
         if ($withService.Count -eq 0 -and $nameOnly.Count -gt 0) { $eligible = $nameOnly; $r.CertState = 'Name passt, Dienst nicht zugewiesen' }
         if ($eligible.Count -eq 0) { continue }
 
+        $valid = New-Object System.Collections.Generic.List[object]
         $cands = New-Object System.Collections.Generic.List[string]
         foreach ($c in $eligible) {
             $exp = ''
-            if ($c.Expired) { $exp = ', abgelaufen' }
+            if ($c.Expired) { $exp = ', abgelaufen' } else { $valid.Add($c) }
             $cands.Add(('{0} (bis {1:dd.MM.yyyy}, {2}{3})' -f $c.Thumbprint, $c.NotAfter, $c.Source, $exp))
         }
         $r.CertCandidates = $cands -join ' | '
-        if ($eligible.Count -ne 1) { continue }
-        $hit = $eligible[0]
+        $r.CertValidCount = $valid.Count
+        foreach ($c in $valid) {
+            if ($c.Source -eq 'öffentliche CA') { $r.CertPublicCount++ }
+            if ($c.Source -match '^CA-Vertrauen|^unbekannt') { $r.CertUnclearCount++ }
+        }
+        if ($withService.Count -ge 1) {
+            $expired = $withService.Count - $valid.Count
+            if ($withService.Count -eq 1) { $r.CertState = 'Zertifikat mit Dienst' }
+            if ($withService.Count -eq 1 -and $expired -eq 1) { $r.CertState = 'Zertifikat mit Dienst, abgelaufen' }
+            if ($withService.Count -gt 1 -and $valid.Count -eq 1) { $r.CertState = 'abgelaufen, neues gleichnamiges aktiviert' }
+            if ($withService.Count -gt 1 -and $valid.Count -gt 1) { $r.CertState = 'mehrere gültige gleichnamige Zertifikate' }
+            if ($withService.Count -gt 1 -and $valid.Count -eq 0) { $r.CertState = 'kein gültiges Zertifikat, alle abgelaufen' }
+        }
+        # one valid certificate left: that is the one to check further (source, expiry, connection names)
+        $hit = $null
+        if ($valid.Count -eq 1) { $hit = $valid[0] }
+        if ($eligible.Count -eq 1) { $hit = $eligible[0] }
+        if ($null -eq $hit) { continue }
         $r.CertThumbprint = $hit.Thumbprint; $r.CertSource = $hit.Source; $r.CertDaysLeft = $hit.DaysLeft
         $r.CertSubject = $hit.Subject; $r.CertDomains = $hit.Domains
-        if ($hit.Expired) { $r.CertState = $r.CertState + ', abgelaufen' }
+        if ($hit.Expired -and $r.CertState -notmatch 'abgelaufen') { $r.CertState = $r.CertState + ', abgelaufen' }
     }
     return $ProtocolRows
 }
@@ -1179,20 +1197,47 @@ function Get-ExDiagFinding {
         $info   = New-Object System.Collections.Generic.List[string]
         $fqdnBy = @{}
         foreach ($s in $inv.Servers) { $fqdnBy[$s.Server.ToLower()] = ([string]$s.Fqdn).ToLower() }
+        # client namespace of each server: host name -> protocols whose https URL uses it
+        $nsBy = @{}
+        foreach ($ep in $inv.Endpoints) {
+            if ($ep.Protocol -eq 'SCP') { continue }
+            foreach ($u in $ep.InternalUrl, $ep.ExternalUrl) {
+                $text = [string]$u
+                if (-not $text) { continue }
+                if ($text -match '://' -and $text -notmatch '^https://') { continue }
+                $h = Get-ExDiagHost $text
+                if (-not $h) { continue }
+                $key = $ep.Server.ToLower() + '|' + $h
+                if (-not $nsBy.ContainsKey($key)) { $nsBy[$key] = New-Object System.Collections.Generic.List[string] }
+                if (-not $nsBy[$key].Contains($ep.Protocol)) { $nsBy[$key].Add($ep.Protocol) }
+            }
+        }
         foreach ($r in $proto) {
             $name  = $r.X509CertificateName.ToLower()
             $label = '{0}/{1}: Name={2}, {3}' -f $r.Server, $r.Protocol, $r.X509CertificateName, $r.CertState
             if ($r.CertCandidates) { $label = $label + ', Kandidaten: ' + $r.CertCandidates }
 
-            # no evidence: certificates not read, or several eligible certificates
-            if ($r.CertState -match 'nicht gelesen|Mehrdeutig') { $unsure.Add($label); continue }
-            if ($r.CertState -match 'kein Zertifikat|abgelaufen|leer') { $bad.Add($label); continue }
+            # no evidence: certificates of the server not read
+            if ($r.CertState -match 'nicht gelesen') { $unsure.Add($label); continue }
+
+            # The name is the client namespace of this server (the endpoints use it): it needs a valid
+            # certificate of a public CA. Without one this is the critical case.
+            $nsKey = $r.Server.ToLower() + '|' + $name
+            if ($nsBy.ContainsKey($nsKey) -and $r.CertPublicCount -eq 0 -and $r.CertUnclearCount -eq 0) {
+                $bad.Add(('kritisch: kein gültiges öffentliches Zertifikat auf der Hauptdomain der Endpunkte {0} ({1}) - {2}' -f $r.X509CertificateName, ($nsBy[$nsKey] -join ', '), $label))
+                continue
+            }
+            if ($r.CertState -match 'kein Zertifikat|kein gültiges|, abgelaufen$|leer') { $bad.Add($label); continue }
+            # leftover of a renewal: shown, the valid certificate is checked below
+            if ($r.CertState -match 'neues gleichnamiges aktiviert') { $info.Add($label + ' - abgelaufenes Zertifikat entfernen') }
+            if ($r.CertState -match 'mehrere gültige') { $info.Add($label); continue }
 
             # delivery state: server name with the Exchange default certificate. It only explains the
             # self-signed certificate; every other check still applies.
             $isDefault = ($name -eq $r.Server.ToLower() -or $name -eq $fqdnBy[$r.Server.ToLower()]) -and $r.CertSource -eq 'Exchange-Standard selbstsigniert'
             $reasons = New-Object System.Collections.Generic.List[string]
-            if ($r.CertState -ne 'Zertifikat mit Dienst') { $reasons.Add('Dienst nicht zugewiesen') }
+            if ($r.CertState -match 'Dienst nicht zugewiesen') { $reasons.Add('Dienst nicht zugewiesen') }
+            if ($nsBy.ContainsKey($nsKey) -and $r.CertPublicCount -eq 0) { $reasons.Add('Hauptdomain der Endpunkte, Quelle des Zertifikats nicht eindeutig öffentlich') }
             if ($r.CertSource -match 'selbstsigniert' -and -not $isDefault) { $reasons.Add('selbstsigniert') }
             if ($null -ne $r.CertDaysLeft -and $r.CertDaysLeft -lt $CertWarnDays) { $reasons.Add(('läuft ab in {0} Tagen' -f $r.CertDaysLeft)) }
             # every name clients connect to must be covered by the certificate the service uses
@@ -1211,7 +1256,7 @@ function Get-ExDiagFinding {
         $all = New-Object System.Collections.Generic.List[string]
         foreach ($x in $bad)    { $all.Add($x) }
         foreach ($x in $soft)   { $all.Add($x) }
-        foreach ($x in $unsure) { $all.Add('nicht entscheidbar: ' + $x) }
+        foreach ($x in $unsure) { $all.Add('nicht geprüft: ' + $x) }
         foreach ($x in $info)   { $all.Add('Info: ' + $x) }
         $st = 'Ausgeschlossen'
         if ($info.Count -gt 0)   { $st = 'Info' }

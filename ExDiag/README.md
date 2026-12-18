@@ -103,17 +103,19 @@ Status wie in der OAB-Matrix, zusätzlich **Info**. `Get-ExDiagFinding` arbeitet
 
 ### IMAP/POP und Zertifikatsname (F20)
 
+**Kritischer Fall:** Ist `X509CertificateName` zugleich ein Hostname der https-Endpunkte des Servers (Hauptdomain, etwa der Name von MAPI, EWS und OWA) und trägt dort kein gültiges Zertifikat einer öffentlichen CA Name und Dienst, meldet F20 „Bestätigt" mit dem Text „kritisch: kein gültiges öffentliches Zertifikat auf der Hauptdomain der Endpunkte" und nennt die Protokolle. Lässt die Quelle nicht erkennen, ob die CA öffentlich ist (Vertrauen per GPO oder Registry), bleibt es bei „Verdacht".
+
 IMAP und POP binden kein Zertifikat per Thumbprint. Der Dienst nimmt den Namen aus `X509CertificateName` und verwendet ein Zertifikat des Servers, das diesen Namen trägt und dem der Dienst zugewiesen ist. ExDiag stellt je Server und Protokoll gegenüber:
 
 | Spalte | Inhalt |
 |---|---|
 | `X509CertificateName` | der Name, nach dem der Dienst sucht |
 | `ConnectionHosts` | Namen aus `InternalConnectionSettings` und `ExternalConnectionSettings`, auf die Clients verbinden; jeder muss im Zertifikat stehen |
-| `CertState` | „Zertifikat mit Dienst" (genau eines passt), „Mehrdeutig - Dienstauswahl nicht verifiziert" (mehrere passen), „Name passt, Dienst nicht zugewiesen", „kein Zertifikat für den Namen"; Zusatz „abgelaufen" |
+| `CertState` | „Zertifikat mit Dienst" (genau eines passt), „abgelaufen, neues gleichnamiges aktiviert" (ein abgelaufenes und genau ein gültiges tragen Name und Dienst; Info, das gültige wird weiter geprüft), „mehrere gültige gleichnamige Zertifikate" (Info), „kein gültiges Zertifikat, alle abgelaufen", „Name passt, Dienst nicht zugewiesen", „kein Zertifikat für den Namen" |
 | `CertCandidates` | alle passenden Zertifikate mit Thumbprint, Ablauf und Quelle |
 | `CertSource` | Quelle des Zertifikats, nur bei genau einem passenden Zertifikat |
 
-Passen mehrere Zertifikate mit zugewiesenem Dienst, legt ExDiag sich nicht fest: Der Befund ist „Ungeprüft" und nennt alle Kandidaten. Welches der Dienst verwendet, zeigt nur das Protokolllog oder eine TLS-Prüfung gegen den Port (993/995).
+Passen mehrere Zertifikate mit zugewiesenem Dienst, nennt der Befund alle Kandidaten. Ein abgelaufenes neben genau einem gültigen gilt als Rest einer Erneuerung („abgelaufen, neues gleichnamiges aktiviert", Info mit dem Hinweis, das abgelaufene zu entfernen); das gültige wird wie ein einzelnes weiter geprüft. Welches Zertifikat der Dienst tatsächlich ausliefert, zeigt das Protokolllog oder eine TLS-Prüfung gegen den Port (993/995).
 
 Die Quelle gibt wieder, was `Get-ExchangeCertificate` liefert, ohne mehr hineinzulesen:
 
