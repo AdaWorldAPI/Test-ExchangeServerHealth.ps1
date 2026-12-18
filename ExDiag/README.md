@@ -18,7 +18,7 @@ Aus GitHub heruntergeladene Dateien (ZIP, Browser) tragen die Download-Markierun
 Get-ChildItem -Path <Ordner des Repos> -Recurse -Include *.ps1,*.psm1 | Unblock-File
 ```
 
-Ein `git clone` setzt keine Markierung. `ExDiag.psm1` entsperrt `OabDiag.psm1` und `ExHealth.psm1` vor dem Nachladen selbst, und `HealthChecker.ps1` nach bestandener Signaturprüfung. Unter `AllSigned` laden die Module nicht.
+Das Skript [`Install-ExDiag.ps1`](../Install-ExDiag.ps1) im Hauptordner erledigt Herunterladen, Entsperren und Laden in einem Schritt. Ein `git clone` setzt keine Markierung. `ExDiag.psm1` entsperrt `OabDiag.psm1` und `ExHealth.psm1` vor dem Nachladen selbst, und `HealthChecker.ps1` nach bestandener Signaturprüfung. Unter `AllSigned` laden die Module nicht.
 
 ## ExDiag – Inventar und Konsistenz
 

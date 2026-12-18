@@ -1,0 +1,84 @@
+﻿#requires -Version 5.1
+<#
+.SYNOPSIS
+    Downloads this repository from GitHub to a local folder, unblocks the files and imports the modules.
+.DESCRIPTION
+    1. Downloads the repository as ZIP (branch, tag or commit given by -Ref).
+    2. Copies it to -Path.
+    3. Removes the Windows download mark from all files (Unblock-File).
+    4. Imports ExDiag.psm1, ExHealth.psm1 and OabDiag.psm1 into the session (skip with -NoImport).
+
+    The modules are not signed. With the execution policy AllSigned they do not load.
+    The computer needs HTTPS access to github.com; on a server without internet access run this
+    on a workstation with -NoImport and copy the folder.
+.EXAMPLE
+    .\Install-ExDiag.ps1
+.EXAMPLE
+    .\Install-ExDiag.ps1 -Path C:\Scripts\ExDiag -Force
+.EXAMPLE
+    # without a local copy of this script
+    & ([scriptblock]::Create((Invoke-RestMethod 'https://raw.githubusercontent.com/AdaWorldAPI/Test-ExchangeServerHealth.ps1/master/Install-ExDiag.ps1'))) -Path C:\Scripts\ExDiag
+#>
+[CmdletBinding()]
+param(
+    # target folder for the repository content
+    [string]$Path = (Join-Path $env:USERPROFILE 'ExDiag'),
+    # branch, tag or commit to download
+    [string]$Ref = 'master',
+    # overwrite files in an existing target folder
+    [switch]$Force,
+    # download and unblock only
+    [switch]$NoImport
+)
+
+$ErrorActionPreference = 'Stop'
+$owner = 'AdaWorldAPI'
+$repo  = 'Test-ExchangeServerHealth.ps1'
+
+if ((Test-Path $Path) -and @(Get-ChildItem -Path $Path -Force).Count -gt 0 -and -not $Force) {
+    throw ("Zielordner '{0}' ist nicht leer. Mit -Force werden vorhandene Dateien überschrieben." -f $Path)
+}
+
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+
+$work = Join-Path $env:TEMP ('ExDiag-' + [guid]::NewGuid().ToString('N'))
+$zip  = Join-Path $work 'repo.zip'
+New-Item -ItemType Directory -Path $work -Force | Out-Null
+try {
+    $url = 'https://github.com/{0}/{1}/archive/{2}.zip' -f $owner, $repo, $Ref
+    Write-Host ('Lade {0}' -f $url)
+    Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
+    Expand-Archive -Path $zip -DestinationPath (Join-Path $work 'x') -Force
+
+    # the archive contains exactly one top-level folder
+    $root = @(Get-ChildItem -Path (Join-Path $work 'x') -Directory)[0]
+    if (-not $root) { throw 'Archiv enthält keinen Ordner.' }
+
+    if (-not (Test-Path $Path)) { New-Item -ItemType Directory -Path $Path -Force | Out-Null }
+    Copy-Item -Path (Join-Path $root.FullName '*') -Destination $Path -Recurse -Force
+}
+finally {
+    Remove-Item -Path $work -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+Get-ChildItem -Path $Path -Recurse -File | Unblock-File
+Write-Host ('Abgelegt und entsperrt: {0}' -f $Path)
+
+$modules = @('ExDiag.psm1', 'ExHealth.psm1', 'OabDiag.psm1')
+$loaded  = New-Object System.Collections.Generic.List[string]
+if (-not $NoImport) {
+    foreach ($m in $modules) {
+        Import-Module (Join-Path $Path (Join-Path 'ExDiag' $m)) -Global -Force -DisableNameChecking
+        $loaded.Add($m)
+    }
+    Write-Host ('Geladen: {0}' -f ($loaded -join ', '))
+    Write-Host 'Start: Invoke-ExDiagnostics -OutputPath C:\Temp\ExDiag -IncludeRuntimeHealth -IncludeOabDeepDive'
+}
+
+[pscustomobject]@{
+    Path    = $Path
+    Ref     = $Ref
+    Modules = ($loaded -join ', ')
+    Script  = (Join-Path $Path 'Test-ExchangeServerHealth.ps1')
+    Doku    = (Join-Path $Path 'ExDiag\README.md')
+}
