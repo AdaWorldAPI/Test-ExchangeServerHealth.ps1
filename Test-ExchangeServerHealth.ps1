@@ -121,6 +121,9 @@ V1.14, 21/05/2015 - Fixed bug with color-coding in report for Transport Queue le
 V1.15, 18/11/2015 - Fixed bug with Exchange 2016 version detection.
 V1.16, 13/04/2017 - Fixed bugs with recovery DB detection, invalid variables, shadow redundancy queues, and lagged copy detection.
 V1.17, 17/05/2017 - Fixed bug with auto-suspended content index detection
+V1.18, 18/12/2026 - Fork: Exchange 2016/2019/SE. Detects 2019 and SE, uses an existing Exchange session or the
+                    2013+ snap-in, adds per-server checks for 2016 and later: component states, Managed
+                    Availability health sets, Extended Protection, IIS certificate and OAuth certificate.
 #>
 
 #requires -version 2
@@ -171,6 +174,8 @@ $ip = $null
 [array]$dags = @()                                          #Array for DAG health check
 [array]$dagdatabases = @()                                  #Array for DAG databases
 [int]$replqueuewarning = 8                                  #Threshold to consider a replication queue unhealthy
+[int]$certwarndays = 60                                     #Days before certificate expiry that count as a warning (Exchange 2016 and later)
+$authcertthumbprint = $null                                 #Thumbprint of the OAuth certificate, read once (Exchange 2016 and later)
 $dagreportbody = $null
 
 $myDir = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -336,6 +341,140 @@ Function New-ServerHealthHTMLTableCell()
     }
     
     return $htmltablecell
+}
+
+#This function colours a report cell by the leading word of its value (Pass, Warn, Fail)
+Function New-ServerHealthHTMLPrefixCell()
+{
+    param( $lineitem )
+
+    $cellvalue = "$($reportline."$lineitem")"
+    $cellclass = $null
+    if ($cellvalue -like "Pass*") { $cellclass = "pass" }
+    if ($cellvalue -like "Warn*") { $cellclass = "warn" }
+    if ($cellvalue -like "Fail*") { $cellclass = "fail" }
+
+    if ($cellclass) { return "<td class=""$cellclass"">$cellvalue</td>" }
+    return "<td>$cellvalue</td>"
+}
+
+#Names of the Exchange 2016/2019/SE specific checks, in report order
+$e16checknames = @("Component State","Health Sets","Extended Protection","IIS Certificate","Auth Certificate")
+
+#This function runs the checks that exist only on Exchange 2016, 2019 and SE.
+#Each result starts with Pass, Warn or Fail so that the report can colour it.
+Function Test-E16ServerSpecifics()
+{
+    param ( $e16server )
+
+    $results = @{}
+    foreach ($name in $e16checknames) { $results[$name] = "Warn (not tested)" }
+
+    #Component states: a server in maintenance mode or with deactivated components.
+    #ForwardSyncDaemon and ProvisioningRps are inactive by default on-premises.
+    try
+    {
+        $inactive = @()
+        foreach ($component in @(Get-ServerComponentState -Identity $e16server -ErrorAction Stop))
+        {
+            if ("$($component.State)" -eq "Active") { continue }
+            if (@("ForwardSyncDaemon","ProvisioningRps") -contains "$($component.Component)") { continue }
+            $inactive += "$($component.Component)"
+        }
+        $results["Component State"] = "Pass"
+        if ($inactive.Count -gt 0) { $results["Component State"] = "Warn (" + ($inactive -join ", ") + ")" }
+        if ($inactive -contains "ServerWideOffline") { $results["Component State"] = "Fail (ServerWideOffline; " + ($inactive -join ", ") + ")" }
+    }
+    catch { $results["Component State"] = "Warn ($($_.Exception.Message))" }
+
+    #Managed Availability health sets that are not healthy
+    try
+    {
+        $unhealthy = @()
+        foreach ($healthset in @(Get-HealthReport -Identity $e16server -ErrorAction Stop))
+        {
+            if (@("Healthy","Disabled") -contains "$($healthset.AlertValue)") { continue }
+            $unhealthy += "$($healthset.HealthSet)"
+        }
+        $results["Health Sets"] = "Pass"
+        if ($unhealthy.Count -gt 0)
+        {
+            $shown = @($unhealthy | Select-Object -First 5) -join ", "
+            $results["Health Sets"] = "Warn ($($unhealthy.Count): $shown)"
+        }
+    }
+    catch { $results["Health Sets"] = "Warn ($($_.Exception.Message))" }
+
+    #Extended Protection on the front-end virtual directories, read from IIS of the server.
+    #The back-end site is not covered here; ExchangeExtendedProtectionManagement.ps1 and HealthChecker.ps1 check both.
+    try
+    {
+        $epcount = @{}
+        $epcmdlets = @("Get-MapiVirtualDirectory","Get-WebServicesVirtualDirectory","Get-OabVirtualDirectory","Get-OwaVirtualDirectory",
+                       "Get-EcpVirtualDirectory","Get-ActiveSyncVirtualDirectory","Get-AutodiscoverVirtualDirectory","Get-PowerShellVirtualDirectory",
+                       "Get-OutlookAnywhere")
+        foreach ($epcmdlet in $epcmdlets)
+        {
+            foreach ($vdir in @(& $epcmdlet -Server $e16server -ErrorAction Stop))
+            {
+                $epvalue = "$($vdir.ExtendedProtectionTokenChecking)"
+                if (!$epvalue) { $epvalue = "None" }
+                $epcount[$epvalue] = [int]$epcount[$epvalue] + 1
+            }
+        }
+        $epparts = @()
+        foreach ($epkey in @("Require","Allow","None")) { if ($epcount.ContainsKey($epkey)) { $epparts += "$epkey $($epcount[$epkey])" } }
+        $eptext = $epparts -join ", "
+        $ephasnone = $epcount.ContainsKey("None")
+        $ephason = ($epcount.ContainsKey("Require") -or $epcount.ContainsKey("Allow"))
+        $results["Extended Protection"] = "Pass (on: $eptext)"
+        if ($ephasnone -and $ephason) { $results["Extended Protection"] = "Warn (partial: $eptext)" }
+        if ($ephasnone -and !$ephason) { $results["Extended Protection"] = "Warn (off: $eptext)" }
+    }
+    catch { $results["Extended Protection"] = "Warn ($($_.Exception.Message))" }
+
+    #Certificates: the IIS certificate with the shortest remaining lifetime and the OAuth certificate
+    try
+    {
+        $certs = @(Get-ExchangeCertificate -Server $e16server -ErrorAction Stop)
+
+        $iisdays = $null
+        foreach ($cert in $certs)
+        {
+            if ("$($cert.Services)" -notmatch "IIS") { continue }
+            $days = [int]($cert.NotAfter - $now).TotalDays
+            if ($iisdays -eq $null -or $days -lt $iisdays) { $iisdays = $days }
+        }
+        $results["IIS Certificate"] = "Fail (no certificate bound to IIS)"
+        if ($iisdays -ne $null)
+        {
+            $results["IIS Certificate"] = "Pass ($iisdays days)"
+            if ($iisdays -le $certwarndays) { $results["IIS Certificate"] = "Warn ($iisdays days)" }
+            if ($iisdays -lt 0) { $results["IIS Certificate"] = "Fail (expired)" }
+        }
+
+        if (!$script:authcertthumbprint) { $script:authcertthumbprint = "$((Get-AuthConfig -ErrorAction Stop).CurrentCertificateThumbprint)" }
+        $authdays = $null
+        foreach ($cert in $certs)
+        {
+            if ("$($cert.Thumbprint)" -ne $script:authcertthumbprint) { continue }
+            $authdays = [int]($cert.NotAfter - $now).TotalDays
+        }
+        $results["Auth Certificate"] = "Fail (OAuth certificate not on this server)"
+        if ($authdays -ne $null)
+        {
+            $results["Auth Certificate"] = "Pass ($authdays days)"
+            if ($authdays -le $certwarndays) { $results["Auth Certificate"] = "Warn ($authdays days)" }
+            if ($authdays -lt 0) { $results["Auth Certificate"] = "Fail (expired)" }
+        }
+    }
+    catch
+    {
+        $results["IIS Certificate"] = "Warn ($($_.Exception.Message))"
+        $results["Auth Certificate"] = "Warn ($($_.Exception.Message))"
+    }
+
+    return $results
 }
 
 #This function is used to write the log file if -Log is used
@@ -519,21 +658,32 @@ if ($Log) {
 Write-Host $initstring0
 if ($Log) {Write-Logfile $initstring0}
 
-#Add Exchange 2010 snapin if not already loaded in the PowerShell session
-if (!(Get-PSSnapin | Where-Object {$_.Name -eq "Microsoft.Exchange.Management.PowerShell.E2010"}))
+#Use the Exchange cmdlets of the current session (Exchange Management Shell or imported remote session) if present.
+#Otherwise load a snapin: the Exchange 2010 name first, then the name used by Exchange 2013 and later.
+if (!(Get-Command Get-ExchangeServer -ErrorAction SilentlyContinue) -and !(Get-PSSnapin | Where-Object {$_.Name -like "Microsoft.Exchange.Management.PowerShell.*"}))
 {
     Write-Verbose $initstring1
     if ($Log) {Write-Logfile $initstring1}
-    try
+    $snapinloaded = $false
+    foreach ($snapinname in @("Microsoft.Exchange.Management.PowerShell.E2010","Microsoft.Exchange.Management.PowerShell.SnapIn"))
     {
-        Add-PSSnapin Microsoft.Exchange.Management.PowerShell.E2010 -ErrorAction STOP
+        if ($snapinloaded) { continue }
+        try
+        {
+            Add-PSSnapin $snapinname -ErrorAction STOP
+            $snapinloaded = $true
+        }
+        catch
+        {
+            Write-Verbose "$snapinname : $($_.Exception.Message)"
+        }
     }
-    catch
+    if (!$snapinloaded)
     {
         #Snapin was not loaded
         Write-Verbose $initstring2
         if ($Log) {Write-Logfile $initstring2}
-        Write-Warning $_.Exception.Message
+        Write-Warning $initstring2
         EXIT
     }
     . $env:ExchangeInstallPath\bin\RemoteExchange.ps1
@@ -718,6 +868,11 @@ foreach ($server in $exchangeservers)
         $serverObj | Add-Member NoteProperty -Name "MB DBs Mounted" -Value "n/a"
         $serverObj | Add-Member NoteProperty -Name "Mail Flow Test" -Value "n/a"
         $serverObj | Add-Member NoteProperty -Name "MAPI Test" -Value "n/a"
+        $serverObj | Add-Member NoteProperty -Name "Component State" -Value "n/a"
+        $serverObj | Add-Member NoteProperty -Name "Health Sets" -Value "n/a"
+        $serverObj | Add-Member NoteProperty -Name "Extended Protection" -Value "n/a"
+        $serverObj | Add-Member NoteProperty -Name "IIS Certificate" -Value "n/a"
+        $serverObj | Add-Member NoteProperty -Name "Auth Certificate" -Value "n/a"
 
         #Check server name resolves in DNS
         if ($Log) {Write-Logfile $string30}
@@ -842,6 +997,16 @@ foreach ($server in $exchangeservers)
                 if ($ExVer -like "Version 15.1*")
                 {
                     $version = "Exchange 2016"
+                }
+
+                if ($ExVer -like "Version 15.2*")
+                {
+                    #Exchange Server SE starts with build 15.2.2562
+                    $version = "Exchange 2019"
+                    if ("$ExVer" -match "\(Build (\d+)")
+                    {
+                        if ([int]$Matches[1] -ge 2562) { $version = "Exchange SE" }
+                    }
                 }
                 
                 Write-Host $version
@@ -1217,6 +1382,31 @@ foreach ($server in $exchangeservers)
 
                 }
                 #END - Exchange 2013/2010/2007 Health Checks
+
+                #START - Exchange 2016/2019/SE specific checks
+                if (@("Exchange 2016","Exchange 2019","Exchange SE") -contains $version)
+                {
+                    if ($Log) {Write-Logfile "Running Exchange 2016/2019/SE specific checks"}
+                    $e16results = Test-E16ServerSpecifics $server
+                    foreach ($e16check in $e16checknames)
+                    {
+                        $e16value = $e16results[$e16check]
+                        $serverObj | Add-Member NoteProperty -Name $e16check -Value $e16value -Force
+                        Write-Host "$e16check : " -NoNewline
+                        $e16color = "White"
+                        if ($e16value -like "Pass*") { $e16color = $pass }
+                        if ($e16value -like "Warn*") { $e16color = $warn }
+                        if ($e16value -like "Fail*") { $e16color = $fail }
+                        Write-Host -ForegroundColor $e16color $e16value
+                        if ($Log) {Write-Logfile "$e16check : $e16value"}
+                        if ($e16value -like "Warn*" -or $e16value -like "Fail*")
+                        {
+                            $serversummary += "$server - $e16check - $e16value"
+                        }
+                    }
+                }
+                #END - Exchange 2016/2019/SE specific checks
+
                 if ($Log) {Write-Logfile "$string50 $server"}
                 $report = $report + $serverObj
             }
@@ -2042,6 +2232,11 @@ if ($ReportMode -or $SendEmail)
                         <th>MB DBs Mounted</th>
                         <th>MAPI Test</th>
                         <th>Mail Flow Test</th>
+                        <th>Component State</th>
+                        <th>Health Sets</th>
+                        <th>Extended Protection</th>
+                        <th>IIS Certificate</th>
+                        <th>Auth Certificate</th>
                         </tr>"
 
     #Exchange Server Health Report Table
@@ -2107,6 +2302,10 @@ if ($ReportMode -or $SendEmail)
         $htmltablerow += (New-ServerHealthHTMLTableCell "MB DBs Mounted")
         $htmltablerow += (New-ServerHealthHTMLTableCell "MAPI Test")
         $htmltablerow += (New-ServerHealthHTMLTableCell "Mail Flow Test")
+        foreach ($e16check in $e16checknames)
+        {
+            $htmltablerow += (New-ServerHealthHTMLPrefixCell $e16check)
+        }
         $htmltablerow += "</tr>"
         
         $serverhealthhtmltable = $serverhealthhtmltable + $htmltablerow
