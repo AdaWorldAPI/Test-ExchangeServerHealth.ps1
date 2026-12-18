@@ -1,4 +1,3 @@
-﻿#requires -Version 5.1
 <#
 .SYNOPSIS
     Downloads this repository from GitHub to a local folder, unblocks the files and imports the modules.
@@ -7,6 +6,9 @@
     2. Copies it to -Path.
     3. Removes the Windows download mark from all files (Unblock-File).
     4. Imports ExDiag.psm1, ExHealth.psm1 and OabDiag.psm1 into the session (skip with -NoImport).
+
+    This file is plain ASCII without a byte order mark, so that it can be run straight from its raw URL
+    (see Loader.PS1). Keep it that way when editing.
 
     The modules are not signed. With the execution policy AllSigned they do not load.
     The computer needs HTTPS access to github.com; on a server without internet access run this
@@ -17,7 +19,7 @@
     .\Install-ExDiag.ps1 -Path C:\Scripts\ExDiag -Force
 .EXAMPLE
     # without a local copy of this script
-    & ([scriptblock]::Create((Invoke-RestMethod 'https://raw.githubusercontent.com/AdaWorldAPI/Test-ExchangeServerHealth.ps1/master/Install-ExDiag.ps1'))) -Path C:\Scripts\ExDiag
+    ICM $([scriptblock]::Create((wget "https://raw.githubusercontent.com/AdaWorldAPI/Test-ExchangeServerHealth.ps1/master/Install-ExDiag.ps1" -UseBasicParsing).Content))
 #>
 [CmdletBinding()]
 param(
@@ -36,7 +38,7 @@ $owner = 'AdaWorldAPI'
 $repo  = 'Test-ExchangeServerHealth.ps1'
 
 if ((Test-Path $Path) -and @(Get-ChildItem -Path $Path -Force).Count -gt 0 -and -not $Force) {
-    throw ("Zielordner '{0}' ist nicht leer. Mit -Force werden vorhandene Dateien überschrieben." -f $Path)
+    throw ("Zielordner '{0}' ist nicht leer. Mit -Force werden vorhandene Dateien ueberschrieben." -f $Path)
 }
 
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -52,7 +54,7 @@ try {
 
     # the archive contains exactly one top-level folder
     $root = @(Get-ChildItem -Path (Join-Path $work 'x') -Directory)[0]
-    if (-not $root) { throw 'Archiv enthält keinen Ordner.' }
+    if (-not $root) { throw 'Archiv enthaelt keinen Ordner.' }
 
     if (-not (Test-Path $Path)) { New-Item -ItemType Directory -Path $Path -Force | Out-Null }
     Copy-Item -Path (Join-Path $root.FullName '*') -Destination $Path -Recurse -Force

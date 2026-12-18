@@ -8,6 +8,7 @@ Fork von `Test-ExchangeServerHealth.ps1` (Paul Cunningham, upstream nicht mehr g
 
 | Datei | Zweck | Doku |
 |---|---|---|
+| [Loader.PS1](Loader.PS1) | Einzeiler zum Starten von `Install-ExDiag.ps1` direkt von GitHub (1-, 2- und 3-Zeilen-Fassung) | [Schnellstart](#schnellstart) |
 | [Install-ExDiag.ps1](Install-ExDiag.ps1) | lädt das Repo herunter, entsperrt die Dateien und lädt die Module | [Schnellstart](#schnellstart) |
 | [Test-ExchangeServerHealth.ps1](Test-ExchangeServerHealth.ps1) | Zustandsbericht je Server und DAG (Konsole, HTML, Mail), V1.18 | [Abschnitt unten](#test-exchangeserverhealthps1) |
 | [ExDiag/ExDiag.psm1](ExDiag/ExDiag.psm1) | Sitzung, Inventar (Endpunkte, Authentifizierungsmethoden, Zertifikate, OAuth, Federation, OAB je Datenbank), Befunde F00–F17, HealthChecker-Aufruf, HTML-Bericht | [ExDiag](ExDiag/README.md#exdiag--inventar-und-konsistenz) |
@@ -21,10 +22,17 @@ Fork von `Test-ExchangeServerHealth.ps1` (Paul Cunningham, upstream nicht mehr g
 In einer PowerShell mit Zugriff auf github.com:
 
 ```powershell
-& ([scriptblock]::Create((Invoke-RestMethod 'https://raw.githubusercontent.com/AdaWorldAPI/Test-ExchangeServerHealth.ps1/master/Install-ExDiag.ps1'))) -Path C:\Scripts\ExDiag
+ICM $([scriptblock]::Create((wget "https://raw.githubusercontent.com/AdaWorldAPI/Test-ExchangeServerHealth.ps1/master/Install-ExDiag.ps1" -UseBasicParsing).Content))
 ```
 
-Das Skript lädt das Repo als ZIP, legt es unter `-Path` ab (Standard: `%USERPROFILE%\ExDiag`), entfernt die Download-Markierung mit `Unblock-File` und lädt die drei Module.
+Das Skript lädt das Repo als ZIP, legt es unter `%USERPROFILE%\ExDiag` ab, entfernt die Download-Markierung mit `Unblock-File` und lädt die drei Module. Die 2- und 3-Zeilen-Fassung stehen in [Loader.PS1](Loader.PS1).
+
+Mit Parametern:
+
+```powershell
+$A = wget "https://raw.githubusercontent.com/AdaWorldAPI/Test-ExchangeServerHealth.ps1/master/Install-ExDiag.ps1" -UseBasicParsing
+& ([scriptblock]::Create("$($A.Content)")) -Path C:\Scripts\ExDiag -Force
+```
 
 | Parameter | Wirkung |
 |---|---|
