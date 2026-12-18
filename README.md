@@ -8,7 +8,7 @@ Fork von `Test-ExchangeServerHealth.ps1` (Paul Cunningham, upstream nicht mehr g
 
 | Datei | Zweck | Doku |
 |---|---|---|
-| [Loader.PS1](Loader.PS1) | Einzeiler zum Starten von `Install-ExDiag.ps1` direkt von GitHub (1-, 2- und 3-Zeilen-Fassung) | [Schnellstart](#schnellstart) |
+| [Loader.PS1](Loader.PS1) | Einzeiler zum Starten von `Install-ExDiag.ps1` direkt von GitHub (1-, 2- und 3-Zeilen-Fassung, `iex (irm …)`) | [Schnellstart](#schnellstart) |
 | [Install-ExDiag.ps1](Install-ExDiag.ps1) | lädt das Repo herunter, entsperrt die Dateien und lädt die Module | [Schnellstart](#schnellstart) |
 | [Test-ExchangeServerHealth.ps1](Test-ExchangeServerHealth.ps1) | Zustandsbericht je Server und DAG (Konsole, HTML, Mail), V1.18 | [Abschnitt unten](#test-exchangeserverhealthps1) |
 | [ExDiag/ExDiag.psm1](ExDiag/ExDiag.psm1) | Sitzung, Inventar (Endpunkte, Authentifizierungsmethoden, Zertifikate, OAuth, Federation, OAB je Datenbank), Befunde F00–F17, HealthChecker-Aufruf, HTML-Bericht | [ExDiag](ExDiag/README.md#exdiag--inventar-und-konsistenz) |
@@ -19,19 +19,18 @@ Fork von `Test-ExchangeServerHealth.ps1` (Paul Cunningham, upstream nicht mehr g
 
 ## Schnellstart
 
-In einer PowerShell mit Zugriff auf github.com:
+In einer PowerShell (5.1 oder 7) mit Zugriff auf github.com:
 
 ```powershell
-ICM $([scriptblock]::Create((wget "https://raw.githubusercontent.com/AdaWorldAPI/Test-ExchangeServerHealth.ps1/master/Install-ExDiag.ps1" -UseBasicParsing).Content))
+iex (irm "https://raw.githubusercontent.com/AdaWorldAPI/Test-ExchangeServerHealth.ps1/master/Install-ExDiag.ps1")
 ```
 
-Das Skript lädt das Repo als ZIP, legt es unter `%USERPROFILE%\ExDiag` ab, entfernt die Download-Markierung mit `Unblock-File` und lädt die drei Module. Die 2- und 3-Zeilen-Fassung stehen in [Loader.PS1](Loader.PS1).
+Das lädt das Repo als ZIP, legt es unter `%USERPROFILE%\ExDiag` ab, entfernt die Download-Markierung mit `Unblock-File` und lädt die drei Module. Auf älteren Windows-Servern vorher TLS 1.2 einschalten; die Fassungen dazu stehen in [Loader.PS1](Loader.PS1).
 
-Mit Parametern:
+Der Einzeiler lässt die Funktion `Install-ExDiag` in der Sitzung zurück. Mit Parametern:
 
 ```powershell
-$A = wget "https://raw.githubusercontent.com/AdaWorldAPI/Test-ExchangeServerHealth.ps1/master/Install-ExDiag.ps1" -UseBasicParsing
-& ([scriptblock]::Create("$($A.Content)")) -Path C:\Scripts\ExDiag -Force
+Install-ExDiag -Path C:\Scripts\ExDiag -Force
 ```
 
 | Parameter | Wirkung |

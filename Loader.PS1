@@ -2,30 +2,31 @@
 EXDIAG-LOADER
 
 # Downloads the repository, unblocks the files and imports ExDiag, ExHealth and OabDiag.
-# Target folder: %USERPROFILE%\ExDiag   (other folder or branch: see "With parameters")
+# Target folder: %USERPROFILE%\ExDiag
+# Works in Windows PowerShell 5.1 and PowerShell 7 (Invoke-RestMethod, no alias needed).
 
 # ONE-LINER
 
-ICM $([scriptblock]::Create((wget "https://raw.githubusercontent.com/AdaWorldAPI/Test-ExchangeServerHealth.ps1/master/Install-ExDiag.ps1" -UseBasicParsing).Content))
+iex (irm "https://raw.githubusercontent.com/AdaWorldAPI/Test-ExchangeServerHealth.ps1/master/Install-ExDiag.ps1")
 
 
-# 2 Line Version
+# 2 Line Version (older Windows Server: switch to TLS 1.2 first)
 
-$A = wget "https://raw.githubusercontent.com/AdaWorldAPI/Test-ExchangeServerHealth.ps1/master/Install-ExDiag.ps1" -UseBasicParsing
-ICM $([scriptblock]::Create("$($A.Content)"))
-
-
-# 3 Line Version
-
-$A = wget "https://raw.githubusercontent.com/AdaWorldAPI/Test-ExchangeServerHealth.ps1/master/Install-ExDiag.ps1" -UseBasicParsing
-$B = "$($A.Content)"
-$C = [scriptblock]::Create("$B") ; Invoke-Command -ScriptBlock $C
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+iex (irm "https://raw.githubusercontent.com/AdaWorldAPI/Test-ExchangeServerHealth.ps1/master/Install-ExDiag.ps1")
 
 
-# With parameters (-Path, -Ref, -Force, -NoImport)
+# 3 Line Version (look at the script before it runs)
 
-$A = wget "https://raw.githubusercontent.com/AdaWorldAPI/Test-ExchangeServerHealth.ps1/master/Install-ExDiag.ps1" -UseBasicParsing
-& ([scriptblock]::Create("$($A.Content)")) -Path C:\Scripts\ExDiag -Force
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+$A = irm "https://raw.githubusercontent.com/AdaWorldAPI/Test-ExchangeServerHealth.ps1/master/Install-ExDiag.ps1"
+$A ; iex $A
+
+
+# With parameters: the one-liner leaves the function Install-ExDiag in the session
+
+Install-ExDiag -Path C:\Scripts\ExDiag -Force
+Install-ExDiag -Ref <branch, tag or commit> -NoImport
 
 
 # Afterwards, in the Exchange Management Shell
