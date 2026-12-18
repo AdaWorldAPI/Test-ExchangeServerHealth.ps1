@@ -86,9 +86,9 @@ Prüft alle Exchange-Server und DAGs der Organisation und gibt das Ergebnis in d
 |---|---|
 | `-Server` | prüft einen einzelnen Server |
 | `-ServerList` | Textdatei mit Servernamen |
-| `-ReportMode` | erzeugt den HTML-Bericht |
-| `-ReportFile` | Dateiname des HTML-Berichts |
-| `-SendEmail` | verschickt den Bericht mit den SMTP-Einstellungen im Skript |
+| `-ReportMode` | schreibt den HTML-Bericht als Datei |
+| `-ReportFile` | Dateiname des HTML-Berichts; die Angabe schreibt die Datei auch ohne `-ReportMode` |
+| `-SendEmail` | verschickt den Bericht mit den SMTP-Einstellungen im Skript; schreibt allein keine Datei |
 | `-AlertsOnly` | verschickt nur bei mindestens einer Warnung oder einem Fehler |
 | `-Log` | schreibt eine Logdatei |
 
@@ -117,8 +117,21 @@ $success = "Erfolgreich"
 | Component State | `Get-ServerComponentState`: nicht aktive Komponenten (Wartungsmodus); ForwardSyncDaemon und ProvisioningRps ausgenommen |
 | Health Sets | `Get-HealthReport`: Health Sets, die nicht fehlerfrei sind |
 | Extended Protection | `ExtendedProtectionTokenChecking` der Front-End-VDirs, gezählt nach Require / Allow / None; Mischung oder durchgehend None ist eine Warnung. Die Back-End-Site wird nicht geprüft. |
-| IIS Certificate | Tage bis zum Ablauf des an IIS gebundenen Zertifikats mit der kürzesten Laufzeit; Warnung ab 60 Tagen (`$certwarndays`) |
+| IIS-assigned Certificates | Zertifikate, die Exchange dem Dienst IIS zugewiesen hat (`Services` enthält IIS): Tage bis zum frühesten Ablauf; Warnung ab 60 Tagen (`$certwarndays`). Die Bindung der IIS-Site selbst wird nicht gelesen. |
 | Auth Certificate | OAuth-Zertifikat aus `Get-AuthConfig` auf dem Server vorhanden, Tage bis zum Ablauf |
+
+### Änderungen in V1.19
+
+Aus einem Code-Review; betrifft vor allem den unbeaufsichtigten Lauf mit `-AlertsOnly`.
+
+- Eine Prüfung, die scheitert oder nichts zurückliefert, meldet Warn bzw. Unknown und nie Pass. Das gilt für die fünf neuen Spalten, für die Datenbankabfrage und für die Replikationsprüfung.
+- Nicht bestandene Prüfungen aus `Test-ReplicationHealth` stehen in der DAG-Zusammenfassung und zählen für `-AlertsOnly`.
+- Scheitert die Datenbankabfrage, steht das in der Zusammenfassung; die Spalten MB DBs Mounted, MAPI Test und Mail Flow Test zeigen Unknown. `Get-PublicFolderDatabase` läuft nur noch für Exchange 2007/2010.
+- Zertifikatsablauf wird am Zeitstempel entschieden; ein vor einer Stunde abgelaufenes Zertifikat ist Fail.
+- Der Mailflow-Test nimmt bei `-Server` und `-ServerList` denselben Weg wie im Gesamtlauf.
+- Remote-Sitzungen der Hilfsfunktionen werden auch im Fehlerfall geschlossen.
+- Die HTML-Datei entsteht nur noch mit `-ReportMode` oder ausdrücklich angegebenem `-ReportFile`.
+- Werte im HTML-Bericht sind HTML-kodiert.
 
 ## Verwandte Werkzeuge
 

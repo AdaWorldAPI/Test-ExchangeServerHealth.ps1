@@ -124,6 +124,10 @@ V1.17, 17/05/2017 - Fixed bug with auto-suspended content index detection
 V1.18, 18/12/2026 - Fork: Exchange 2016/2019/SE. Detects 2019 and SE, uses an existing Exchange session or the
                     2013+ snap-in, adds per-server checks for 2016 and later: component states, Managed
                     Availability health sets, Extended Protection, IIS certificate and OAuth certificate.
+V1.19, 18/12/2026 - Review fixes: failed or empty checks report Warn/Unknown instead of Pass; DAG replication
+                    failures count as alerts; certificate expiry decided on the timestamp; database discovery
+                    errors are reported; remote sessions are cleaned up; the HTML file is written only with
+                    -ReportMode or -ReportFile; report values are HTML-encoded.
 #>
 
 #requires -version 2
@@ -343,6 +347,14 @@ Function New-ServerHealthHTMLTableCell()
     return $htmltablecell
 }
 
+#This function encodes a value for use as HTML text (exception messages are not safe HTML)
+Function ConvertTo-HtmlText()
+{
+    param( $text )
+
+    return "$text".Replace("&","&amp;").Replace("<","&lt;").Replace(">","&gt;").Replace('"',"&quot;")
+}
+
 #This function colours a report cell by the leading word of its value (Pass, Warn, Fail)
 Function New-ServerHealthHTMLPrefixCell()
 {
@@ -354,19 +366,32 @@ Function New-ServerHealthHTMLPrefixCell()
     if ($cellvalue -like "Warn*") { $cellclass = "warn" }
     if ($cellvalue -like "Fail*") { $cellclass = "fail" }
 
-    if ($cellclass) { return "<td class=""$cellclass"">$cellvalue</td>" }
-    return "<td>$cellvalue</td>"
+    $cellhtml = ConvertTo-HtmlText $cellvalue
+    if ($cellclass) { return "<td class=""$cellclass"">$cellhtml</td>" }
+    return "<td>$cellhtml</td>"
 }
 
 #Names of the Exchange 2016/2019/SE specific checks, in report order
-$e16checknames = @("Component State","Health Sets","Extended Protection","IIS Certificate","Auth Certificate")
+$e16checknames = @("Component State","Health Sets","Extended Protection","IIS-assigned Certificates","Auth Certificate")
 
 #This function runs the checks that exist only on Exchange 2016, 2019 and SE.
 #Each result starts with Pass, Warn or Fail so that the report can colour it.
+Function Get-E16CertificateState()
+{
+    param ( $notafter )
+
+    #Expiry is decided on the timestamp itself; the day count is rounded down and only shown
+    if ($notafter -lt $now) { return "Fail (expired)" }
+    $days = [int][math]::Floor(($notafter - $now).TotalDays)
+    if ($days -le $certwarndays) { return "Warn ($days days)" }
+    return "Pass ($days days)"
+}
+
 Function Test-E16ServerSpecifics()
 {
     param ( $e16server )
 
+    #A check that fails or returns nothing stays a warning: only evaluated data can pass.
     $results = @{}
     foreach ($name in $e16checknames) { $results[$name] = "Warn (not tested)" }
 
@@ -374,33 +399,49 @@ Function Test-E16ServerSpecifics()
     #ForwardSyncDaemon and ProvisioningRps are inactive by default on-premises.
     try
     {
-        $inactive = @()
-        foreach ($component in @(Get-ServerComponentState -Identity $e16server -ErrorAction Stop))
+        $components = @(Get-ServerComponentState -Identity $e16server -ErrorAction Stop)
+        if ($components.Count -eq 0)
         {
-            if ("$($component.State)" -eq "Active") { continue }
-            if (@("ForwardSyncDaemon","ProvisioningRps") -contains "$($component.Component)") { continue }
-            $inactive += "$($component.Component)"
+            $results["Component State"] = "Warn (no component data returned)"
         }
-        $results["Component State"] = "Pass"
-        if ($inactive.Count -gt 0) { $results["Component State"] = "Warn (" + ($inactive -join ", ") + ")" }
-        if ($inactive -contains "ServerWideOffline") { $results["Component State"] = "Fail (ServerWideOffline; " + ($inactive -join ", ") + ")" }
+        else
+        {
+            $inactive = @()
+            foreach ($component in $components)
+            {
+                if ("$($component.State)" -eq "Active") { continue }
+                if (@("ForwardSyncDaemon","ProvisioningRps") -contains "$($component.Component)") { continue }
+                $inactive += "$($component.Component)"
+            }
+            $results["Component State"] = "Pass"
+            if ($inactive.Count -gt 0) { $results["Component State"] = "Warn (" + ($inactive -join ", ") + ")" }
+            if ($inactive -contains "ServerWideOffline") { $results["Component State"] = "Fail (ServerWideOffline; " + ($inactive -join ", ") + ")" }
+        }
     }
     catch { $results["Component State"] = "Warn ($($_.Exception.Message))" }
 
     #Managed Availability health sets that are not healthy
     try
     {
-        $unhealthy = @()
-        foreach ($healthset in @(Get-HealthReport -Identity $e16server -ErrorAction Stop))
+        $healthsets = @(Get-HealthReport -Identity $e16server -ErrorAction Stop)
+        if ($healthsets.Count -eq 0)
         {
-            if (@("Healthy","Disabled") -contains "$($healthset.AlertValue)") { continue }
-            $unhealthy += "$($healthset.HealthSet)"
+            $results["Health Sets"] = "Warn (no health data returned)"
         }
-        $results["Health Sets"] = "Pass"
-        if ($unhealthy.Count -gt 0)
+        else
         {
-            $shown = @($unhealthy | Select-Object -First 5) -join ", "
-            $results["Health Sets"] = "Warn ($($unhealthy.Count): $shown)"
+            $unhealthy = @()
+            foreach ($healthset in $healthsets)
+            {
+                if (@("Healthy","Disabled") -contains "$($healthset.AlertValue)") { continue }
+                $unhealthy += "$($healthset.HealthSet)"
+            }
+            $results["Health Sets"] = "Pass"
+            if ($unhealthy.Count -gt 0)
+            {
+                $shown = @($unhealthy | Select-Object -First 5) -join ", "
+                $results["Health Sets"] = "Warn ($($unhealthy.Count): $shown)"
+            }
         }
     }
     catch { $results["Health Sets"] = "Warn ($($_.Exception.Message))" }
@@ -410,6 +451,7 @@ Function Test-E16ServerSpecifics()
     try
     {
         $epcount = @{}
+        $eptotal = 0
         $epcmdlets = @("Get-MapiVirtualDirectory","Get-WebServicesVirtualDirectory","Get-OabVirtualDirectory","Get-OwaVirtualDirectory",
                        "Get-EcpVirtualDirectory","Get-ActiveSyncVirtualDirectory","Get-AutodiscoverVirtualDirectory","Get-PowerShellVirtualDirectory",
                        "Get-OutlookAnywhere")
@@ -417,61 +459,84 @@ Function Test-E16ServerSpecifics()
         {
             foreach ($vdir in @(& $epcmdlet -Server $e16server -ErrorAction Stop))
             {
+                $eptotal++
                 $epvalue = "$($vdir.ExtendedProtectionTokenChecking)"
                 if (!$epvalue) { $epvalue = "None" }
                 $epcount[$epvalue] = [int]$epcount[$epvalue] + 1
             }
         }
-        $epparts = @()
-        foreach ($epkey in @("Require","Allow","None")) { if ($epcount.ContainsKey($epkey)) { $epparts += "$epkey $($epcount[$epkey])" } }
-        $eptext = $epparts -join ", "
-        $ephasnone = $epcount.ContainsKey("None")
-        $ephason = ($epcount.ContainsKey("Require") -or $epcount.ContainsKey("Allow"))
-        $results["Extended Protection"] = "Pass (on: $eptext)"
-        if ($ephasnone -and $ephason) { $results["Extended Protection"] = "Warn (partial: $eptext)" }
-        if ($ephasnone -and !$ephason) { $results["Extended Protection"] = "Warn (off: $eptext)" }
+        if ($eptotal -eq 0)
+        {
+            $results["Extended Protection"] = "Warn (no virtual directory data returned)"
+        }
+        else
+        {
+            $epknown = @("Require","Allow","None")
+            $epparts = @()
+            $epunexpected = @()
+            foreach ($epkey in $epknown) { if ($epcount.ContainsKey($epkey)) { $epparts += "$epkey $($epcount[$epkey])" } }
+            foreach ($epkey in @($epcount.Keys))
+            {
+                if ($epknown -contains $epkey) { continue }
+                $epunexpected += "$epkey $($epcount[$epkey])"
+            }
+            $eptext = $epparts -join ", "
+            $ephasnone = $epcount.ContainsKey("None")
+            $ephason = ($epcount.ContainsKey("Require") -or $epcount.ContainsKey("Allow"))
+            $results["Extended Protection"] = "Pass (on: $eptext)"
+            if ($ephasnone -and $ephason) { $results["Extended Protection"] = "Warn (partial: $eptext)" }
+            if ($ephasnone -and !$ephason) { $results["Extended Protection"] = "Warn (off: $eptext)" }
+            if ($epunexpected.Count -gt 0) { $results["Extended Protection"] = "Warn (unexpected value: " + ($epunexpected -join ", ") + "; $eptext)" }
+        }
     }
     catch { $results["Extended Protection"] = "Warn ($($_.Exception.Message))" }
 
-    #Certificates: the IIS certificate with the shortest remaining lifetime and the OAuth certificate
+    #Certificates that Exchange has assigned to IIS (Services contains IIS). This is the Exchange assignment,
+    #not a reading of the IIS site binding; the certificate with the earliest expiry decides.
+    $certs = $null
     try
     {
         $certs = @(Get-ExchangeCertificate -Server $e16server -ErrorAction Stop)
-
-        $iisdays = $null
-        foreach ($cert in $certs)
+        if ($certs.Count -eq 0)
         {
-            if ("$($cert.Services)" -notmatch "IIS") { continue }
-            $days = [int]($cert.NotAfter - $now).TotalDays
-            if ($iisdays -eq $null -or $days -lt $iisdays) { $iisdays = $days }
-        }
-        $results["IIS Certificate"] = "Fail (no certificate bound to IIS)"
-        if ($iisdays -ne $null)
-        {
-            $results["IIS Certificate"] = "Pass ($iisdays days)"
-            if ($iisdays -le $certwarndays) { $results["IIS Certificate"] = "Warn ($iisdays days)" }
-            if ($iisdays -lt 0) { $results["IIS Certificate"] = "Fail (expired)" }
-        }
-
-        if (!$script:authcertthumbprint) { $script:authcertthumbprint = "$((Get-AuthConfig -ErrorAction Stop).CurrentCertificateThumbprint)" }
-        $authdays = $null
-        foreach ($cert in $certs)
-        {
-            if ("$($cert.Thumbprint)" -ne $script:authcertthumbprint) { continue }
-            $authdays = [int]($cert.NotAfter - $now).TotalDays
-        }
-        $results["Auth Certificate"] = "Fail (OAuth certificate not on this server)"
-        if ($authdays -ne $null)
-        {
-            $results["Auth Certificate"] = "Pass ($authdays days)"
-            if ($authdays -le $certwarndays) { $results["Auth Certificate"] = "Warn ($authdays days)" }
-            if ($authdays -lt 0) { $results["Auth Certificate"] = "Fail (expired)" }
+            $results["IIS-assigned Certificates"] = "Warn (no certificate data returned)"
+            $results["Auth Certificate"] = "Warn (no certificate data returned)"
+            $certs = $null
         }
     }
     catch
     {
-        $results["IIS Certificate"] = "Warn ($($_.Exception.Message))"
+        $certs = $null
+        $results["IIS-assigned Certificates"] = "Warn ($($_.Exception.Message))"
         $results["Auth Certificate"] = "Warn ($($_.Exception.Message))"
+    }
+
+    if ($certs -ne $null)
+    {
+        $iisnotafter = $null
+        foreach ($cert in $certs)
+        {
+            if ("$($cert.Services)" -notmatch "IIS") { continue }
+            if ($iisnotafter -eq $null -or $cert.NotAfter -lt $iisnotafter) { $iisnotafter = $cert.NotAfter }
+        }
+        $results["IIS-assigned Certificates"] = "Fail (no certificate assigned to IIS)"
+        if ($iisnotafter -ne $null) { $results["IIS-assigned Certificates"] = Get-E16CertificateState $iisnotafter }
+
+        #OAuth certificate: its own try, so that a failing Get-AuthConfig does not hide the IIS result
+        try
+        {
+            if (!$script:authcertthumbprint) { $script:authcertthumbprint = "$((Get-AuthConfig -ErrorAction Stop).CurrentCertificateThumbprint)" }
+            $authnotafter = $null
+            foreach ($cert in $certs)
+            {
+                if ("$($cert.Thumbprint)" -ne $script:authcertthumbprint) { continue }
+                $authnotafter = $cert.NotAfter
+            }
+            $results["Auth Certificate"] = "Fail (OAuth certificate not on this server)"
+            if (!$script:authcertthumbprint) { $results["Auth Certificate"] = "Warn (no OAuth certificate configured)" }
+            if ($authnotafter -ne $null) { $results["Auth Certificate"] = Get-E16CertificateState $authnotafter }
+        }
+        catch { $results["Auth Certificate"] = "Warn ($($_.Exception.Message))" }
     }
 
     return $results
@@ -554,20 +619,10 @@ Function Test-E15MailFlow()
         $url = "http://$e15mailboxserver/powershell"
     }
 
+    $session = $null
     try
     {
         $session = New-PSSession -ConfigurationName Microsoft.Exchange -ConnectionUri $url -ErrorAction STOP
-    }
-    catch
-    {
-        Write-Verbose "Something went wrong"
-        if ($Log) {Write-LogFile $_.Exception.Message}
-        Write-Warning $_.Exception.Message
-        $e15mailflowresult = "Fail"
-    }
-
-    try
-    {
         Write-Verbose "Running mail flow test on $e15mailboxserver"
         $result = Invoke-Command -Session $session {Test-Mailflow} -ErrorAction STOP
         $e15mailflowresult = $result.TestMailflowResult
@@ -579,11 +634,16 @@ Function Test-E15MailFlow()
         Write-Warning $_.Exception.Message
         $e15mailflowresult = "Fail"
     }
+    finally
+    {
+        if ($session -ne $null)
+        {
+            Write-Verbose "Removing PSSession"
+            Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+        }
+    }
 
     Write-Verbose "Mail flow test: $e15mailflowresult"
-    Write-Verbose "Removing PSSession"
-    Remove-PSSession $session.Id
-
     return $e15mailflowresult
 }
 
@@ -607,22 +667,12 @@ Function Test-E14ReplicationHealth()
 
     Write-Verbose "Using URL $url"
 
+    #Returns $null when the session or the test fails; the caller reports that as "could not be tested"
+    $session = $null
     try
     {
         $session = New-PSSession -ConfigurationName Microsoft.Exchange -ConnectionUri $url -ErrorAction STOP
-    }
-    catch
-    {
-        Write-Verbose "Something went wrong"
-        if ($Log) {Write-LogFile $_.Exception.Message}
-        Write-Warning $_.Exception.Message
-        #$e14replicationhealth = "Fail"
-    }
-
-    try
-    {
         Write-Verbose "Running replication health test on $e14mailboxserver"
-        #$e14replicationhealth = Invoke-Command -Session $session {Test-ReplicationHealth} -ErrorAction STOP
         $e14replicationhealth = Invoke-Command -Session $session -Args $e14mailboxserver.Name {Test-ReplicationHealth $args[0]} -ErrorAction STOP
     }
     catch
@@ -630,12 +680,16 @@ Function Test-E14ReplicationHealth()
         Write-Verbose "An error occurred"
         if ($Log) {Write-LogFile $_.Exception.Message}
         Write-Warning $_.Exception.Message
-        #$e14replicationhealth = "Fail"
+        $e14replicationhealth = $null
     }
-
-    #Write-Verbose "Replication health test: $e14replicationhealth"
-    Write-Verbose "Removing PSSession"
-    Remove-PSSession $session.Id
+    finally
+    {
+        if ($session -ne $null)
+        {
+            Write-Verbose "Removing PSSession"
+            Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+        }
+    }
 
     return $e14replicationhealth
 }
@@ -796,8 +850,12 @@ else
     }
 }
 
-### Check if any Exchange 2013 servers exist
-if ($GetExchangeServerResults | Where-Object {$_.AdminDisplayVersion -like "Version 15.*"})
+### Check if any Exchange 2013 or later servers exist.
+### With -Server or -ServerList the organization inventory is not loaded above, so it is read here.
+### Otherwise the mail flow test would take a different path than in a full run.
+$allexchangeservers = $GetExchangeServerResults
+if (!$allexchangeservers) { $allexchangeservers = @(Get-ExchangeServer) }
+if ($allexchangeservers | Where-Object {$_.AdminDisplayVersion -like "Version 15.*"})
 {
     [bool]$HasE15 = $true
 }
@@ -871,7 +929,7 @@ foreach ($server in $exchangeservers)
         $serverObj | Add-Member NoteProperty -Name "Component State" -Value "n/a"
         $serverObj | Add-Member NoteProperty -Name "Health Sets" -Value "n/a"
         $serverObj | Add-Member NoteProperty -Name "Extended Protection" -Value "n/a"
-        $serverObj | Add-Member NoteProperty -Name "IIS Certificate" -Value "n/a"
+        $serverObj | Add-Member NoteProperty -Name "IIS-assigned Certificates" -Value "n/a"
         $serverObj | Add-Member NoteProperty -Name "Auth Certificate" -Value "n/a"
 
         #Check server name resolves in DNS
@@ -1169,16 +1227,35 @@ foreach ($server in $exchangeservers)
                         if ($Log) {Write-Logfile $string37}
                         
                         #Get the PF and MB databases
-                        [array]$pfdbs = @(Get-PublicFolderDatabase -server $server -status -WarningAction SilentlyContinue)
-                        [array]$mbdbs = @(Get-MailboxDatabase -server $server -status | Where-Object {$_.Recovery -ne $true})
-                        
-                        if ($version -ne "Exchange 2007")
+                        #A failed query must not look like "no databases"
+                        $dbdiscoveryfailed = $false
+                        [array]$pfdbs = @()
+                        [array]$mbdbs = @()
+                        [array]$activedbs = @()
+                        try
                         {
-                            [array]$activedbs = @(Get-MailboxDatabase -server $server -status | Where-Object {$_.Recovery -ne $true -and $_.MountedOnServer -eq ($serverinfo.fqdn)})
+                            #Public folder databases exist only up to Exchange 2010
+                            if (@("Exchange 2007","Exchange 2010") -contains $version)
+                            {
+                                [array]$pfdbs = @(Get-PublicFolderDatabase -server $server -status -WarningAction SilentlyContinue -ErrorAction Stop)
+                            }
+                            [array]$mbdbs = @(Get-MailboxDatabase -server $server -status -ErrorAction Stop | Where-Object {$_.Recovery -ne $true})
+
+                            if ($version -ne "Exchange 2007")
+                            {
+                                [array]$activedbs = @($mbdbs | Where-Object {$_.MountedOnServer -eq ($serverinfo.fqdn)})
+                            }
+                            else
+                            {
+                                [array]$activedbs = $mbdbs
+                            }
                         }
-                        else
+                        catch
                         {
-                            [array]$activedbs = $mbdbs
+                            $dbdiscoveryfailed = $true
+                            Write-Host -ForegroundColor $warn "Could not retrieve database state: $($_.Exception.Message)"
+                            if ($Log) {Write-Logfile "Could not retrieve database state: $($_.Exception.Message)"}
+                            $serversummary += "$server - Could not retrieve database state"
                         }
                         
                         #START - Database Mount Check
@@ -1377,6 +1454,14 @@ foreach ($server in $exchangeservers)
                             if ($Log) {Write-Logfile $string49}
                         }
                         #END - Mail Flow Test
+
+                        if ($dbdiscoveryfailed)
+                        {
+                            #The checks above were skipped: show that instead of "n/a" or "no active databases"
+                            $serverObj | Add-Member NoteProperty -Name "MB DBs Mounted" -Value "Unknown" -Force
+                            $serverObj | Add-Member NoteProperty -Name "MAPI Test" -Value "Unknown" -Force
+                            $serverObj | Add-Member NoteProperty -Name "Mail Flow Test" -Value "Unknown" -Force
+                        }
                     }
                     #END - Mailbox Server Check
 
@@ -1767,7 +1852,23 @@ if ($($dags.count) -gt 0)
             }
             else
             {
-                $replicationhealth = Test-ReplicationHealth -Identity $dagmember
+                try
+                {
+                    $replicationhealth = @(Test-ReplicationHealth -Identity $dagmember -ErrorAction Stop)
+                }
+                catch
+                {
+                    $replicationhealth = @()
+                    Write-Warning $_.Exception.Message
+                    if ($Log) {Write-Logfile $_.Exception.Message}
+                }
+            }
+
+            #A member without any result was not tested: that is a warning, not a pass
+            $replicationhealth = @($replicationhealth | Where-Object {$_ -ne $null})
+            if ($replicationhealth.Count -eq 0)
+            {
+                $dagsummary += "$($dagmember.Name) - Replication health could not be tested"
             }
             
             foreach ($healthitem in $replicationhealth)
@@ -1784,6 +1885,11 @@ if ($($dags.count) -gt 0)
                 Write-Verbose $tmpstring
                 if ($Log) {Write-Logfile $tmpstring}
                 $memberObj | Add-Member NoteProperty -Name $($healthitem.Check) -Value $healthitemresult -Force
+                #Every check that did not pass is an alert (shown in the summary, counted by -AlertsOnly)
+                if ($healthitem.Result -ne $null -and "$healthitemresult" -ne "Passed")
+                {
+                    $dagsummary += "$($dagmember.Name) - Replication health check $($healthitem.Check) is $healthitemresult"
+                }
             }
             $dagmemberReport += $memberObj
         }
@@ -1894,7 +2000,7 @@ if ($($dags.count) -gt 0)
                 
                 #Fail if unhealthy queues = total queues
                 #Warn if more than one unhealthy queue
-                if ($($line."Total Queues") -eq $($line."Unhealthy Queues"))
+                if ($($line."Total Copies") -eq $($line."Unhealthy Queues"))
                 {
                     $htmltablerow += "<td class=""fail"">$($line."Unhealthy Queues")</td>"
                 }
@@ -2135,7 +2241,8 @@ else
 
 Write-Host $string16
 ### Begin report generation
-if ($ReportMode -or $SendEmail)
+#An explicitly given -ReportFile asks for the report as well
+if ($ReportMode -or $SendEmail -or $PSBoundParameters.ContainsKey('ReportFile'))
 {
     #Get report generation timestamp
     $reportime = Get-Date
@@ -2173,7 +2280,7 @@ if ($ReportMode -or $SendEmail)
                         <ul>"
         foreach ($reportline in $serversummary)
         {
-            $serversummaryhtml +="<li>$reportline</li>"
+            $serversummaryhtml +="<li>$(ConvertTo-HtmlText $reportline)</li>"
         }
         $serversummaryhtml += "</ul></p>"
         $alerts = $true
@@ -2198,7 +2305,7 @@ if ($ReportMode -or $SendEmail)
                         <ul>"
         foreach ($reportline in $dagsummary)
         {
-            $dagsummaryhtml +="<li>$reportline</li>"
+            $dagsummaryhtml +="<li>$(ConvertTo-HtmlText $reportline)</li>"
         }
         $dagsummaryhtml += "</ul></p>"
         $alerts = $true
@@ -2235,7 +2342,7 @@ if ($ReportMode -or $SendEmail)
                         <th>Component State</th>
                         <th>Health Sets</th>
                         <th>Extended Protection</th>
-                        <th>IIS Certificate</th>
+                        <th>IIS-assigned Certificates</th>
                         <th>Auth Certificate</th>
                         </tr>"
 
@@ -2318,7 +2425,8 @@ if ($ReportMode -or $SendEmail)
 
     $htmlreport = $htmlhead + $serversummaryhtml + $dagsummaryhtml + $serverhealthhtmltable + $dagreportbody + $htmltail
     
-    if ($ReportMode -or $ReportFile)
+    #-ReportFile has a default value, so it cannot serve as a switch: write the file only when asked for
+    if ($ReportMode -or $PSBoundParameters.ContainsKey('ReportFile'))
     {
         $htmlreport | Out-File $ReportFile -Encoding UTF8
     }
