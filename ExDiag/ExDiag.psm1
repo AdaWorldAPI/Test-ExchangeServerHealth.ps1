@@ -1,0 +1,923 @@
+﻿#requires -Version 5.1
+<#
+    ExDiag.psm1 - Exchange on-premises coexistence inventory and consistency check (2016 / 2019 / SE).
+
+    Session    : Initialize-ExDiagSession            (existing EMS, remote PowerShell or snap-in)
+    Collectors : Get-ExDiagServer, Get-ExDiagEndpoint, Get-ExDiagCertificate, Get-ExDiagAuthConfig,
+                 Get-ExDiagOabConfig, Get-ExDiagServerSecurity, Get-ExDiagSpn, Get-ExDiagInventory
+    Analysis   : Get-ExDiagFinding                   (pure function on the inventory)
+    External   : Invoke-ExDiagHealthChecker          (runs the signed CSS-Exchange HealthChecker.ps1)
+    Output     : Export-ExDiagReport                 (one HTML file + one CSV per table)
+    Fix        : Set-ExDiagDatabaseOab               (before/after snapshot + confirmation)
+    Entry      : Invoke-ExDiagnostics
+
+    Collectors and analysis are read-only. OAB event deep dive lives in OabDiag.psm1 (same folder).
+#>
+
+Set-StrictMode -Version 2.0
+
+$script:HealthCheckerUri = 'https://github.com/microsoft/CSS-Exchange/releases/latest/download/HealthChecker.ps1'
+$script:Session = $null
+
+#region ---------- helpers ----------
+
+function Write-ExDiagLog {
+    param([string]$Message, [string]$Level = 'INFO')
+    Write-Host ('[{0}] [{1}] {2}' -f (Get-Date -Format 'HH:mm:ss'), $Level, $Message)
+}
+
+function Read-ExDiagProp {
+    # Safe property read (works for live and deserialized objects under StrictMode).
+    param($InputObject, [string]$Name)
+    if ($null -eq $InputObject) { return $null }
+    $p = $InputObject.PSObject.Properties[$Name]
+    if ($null -eq $p) { return $null }
+    return $p.Value
+}
+
+function Join-ExDiagValue {
+    # Multi-valued property -> sorted, comma separated string.
+    param($Value)
+    $list = New-Object System.Collections.Generic.List[string]
+    foreach ($v in @($Value)) {
+        if ($null -eq $v) { continue }
+        $t = [string]$v
+        if ($t) { $list.Add($t) }
+    }
+    $list.Sort()
+    return ($list -join ',')
+}
+
+function Get-ExDiagHost {
+    param($Url)
+    $u = [string]$Url
+    if (-not $u) { return '' }
+    if ($u -notmatch '://') { return $u.ToLower() }
+    try { return ([uri]$u).Host.ToLower() } catch { return '' }
+}
+
+function Test-ExDiagHostCovered {
+    # Exact match or single-label wildcard match against certificate domains.
+    param([string]$HostName, [string[]]$Domain)
+    $h = $HostName.ToLower()
+    foreach ($d in $Domain) {
+        $x = ([string]$d).ToLower()
+        if ($x -eq $h) { return $true }
+        if (-not $x.StartsWith('*.')) { continue }
+        $suffix = $x.Substring(1)
+        if (-not $h.EndsWith($suffix)) { continue }
+        if ($h.Substring(0, $h.Length - $suffix.Length) -notmatch '\.') { return $true }
+    }
+    return $false
+}
+
+function Get-ExDiagGroup {
+    # Groups rows by the combined value of $Property; returns signature -> list of servers.
+    param($Rows, [string[]]$Property)
+    $g = @{}
+    foreach ($r in $Rows) {
+        $parts = New-Object System.Collections.Generic.List[string]
+        foreach ($p in $Property) { $parts.Add(('{0}={1}' -f $p, (Read-ExDiagProp $r $p))) }
+        $k = $parts -join '; '
+        if (-not $g.ContainsKey($k)) { $g[$k] = New-Object System.Collections.Generic.List[string] }
+        $g[$k].Add([string](Read-ExDiagProp $r 'Server'))
+    }
+    return $g
+}
+
+function Format-ExDiagGroup {
+    param([hashtable]$Group)
+    $parts = New-Object System.Collections.Generic.List[string]
+    foreach ($k in $Group.Keys) { $parts.Add(('[{0}] {1}' -f ($Group[$k] -join ','), $k)) }
+    return ($parts -join ' || ')
+}
+
+function New-ExDiagFinding {
+    param([string]$Id, [string]$Bereich, [string]$Pruefung, [string]$Status, [string]$Befund,
+          [string]$Troubleshooting = '', [string]$Fix = '-', [string]$Logs = '-')
+    return [pscustomobject]@{
+        Id = $Id; Bereich = $Bereich; Pruefung = $Pruefung; Status = $Status; Befund = $Befund
+        Troubleshooting = $Troubleshooting; Fix = $Fix; Logs = $Logs
+    }
+}
+
+function Save-ExDiagSnapshot {
+    param([string]$BackupPath, [string]$Action, [ValidateSet('before', 'after')][string]$Stage, $Data)
+    if (-not (Test-Path $BackupPath)) { New-Item -ItemType Directory -Path $BackupPath -Force | Out-Null }
+    $file = Join-Path $BackupPath ('{0}_{1}.json' -f $Action, $Stage)
+    [ordered]@{
+        Action = $Action; Stage = $Stage; Time = (Get-Date).ToString('s')
+        Operator = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name; Data = $Data
+    } | ConvertTo-Json -Depth 6 | Set-Content -Path $file -Encoding UTF8
+    Write-ExDiagLog ('Snapshot ({0}) geschrieben: {1}' -f $Stage, $file)
+    return $file
+}
+
+#endregion
+
+#region ---------- session ----------
+
+function Initialize-ExDiagSession {
+    <#
+    .SYNOPSIS
+        Makes the Exchange cmdlets available: existing EMS, remote PowerShell session or local snap-in.
+    .DESCRIPTION
+        Auto    : use existing cmdlets, else remote PowerShell (Kerberos), else snap-in.
+        Remote  : New-PSSession to http://<Server>/PowerShell/ (RBAC applies, objects are deserialized).
+        SnapIn  : Add-PSSnapin on an Exchange server (bypasses RBAC; use only where remote PowerShell is broken).
+    #>
+    [CmdletBinding()]
+    param(
+        [ValidateSet('Auto', 'Existing', 'Remote', 'SnapIn')][string]$Method = 'Auto',
+        [string]$Server
+    )
+    $have = [bool](Get-Command Get-ExchangeServer -ErrorAction SilentlyContinue)
+    if ($have -and $Method -in 'Auto', 'Existing') { return 'Existing' }
+    if ($Method -eq 'Existing') { throw 'Keine Exchange-Cmdlets in dieser Sitzung.' }
+
+    if ($Method -in 'Auto', 'Remote') {
+        $target = $Server
+        if (-not $target) { $target = [System.Net.Dns]::GetHostEntry($env:COMPUTERNAME).HostName }
+        try {
+            $sess = New-PSSession -ConfigurationName Microsoft.Exchange -ConnectionUri ('http://{0}/PowerShell/' -f $target) -Authentication Kerberos -ErrorAction Stop
+            Import-Module (Import-PSSession $sess -DisableNameChecking -AllowClobber) -Global -DisableNameChecking
+            $script:Session = $sess
+            Write-ExDiagLog ('Remote PowerShell verbunden: {0}' -f $target)
+            return 'Remote'
+        }
+        catch {
+            if ($Method -eq 'Remote') { throw }
+            Write-ExDiagLog ('Remote PowerShell nicht möglich ({0}) - weiter mit Snap-in' -f $_.Exception.Message) 'WARN'
+        }
+    }
+    Add-PSSnapin Microsoft.Exchange.Management.PowerShell.SnapIn -ErrorAction Stop
+    Write-ExDiagLog 'Snap-in geladen (ohne RBAC).' 'WARN'
+    return 'SnapIn'
+}
+
+#endregion
+
+#region ---------- collectors ----------
+
+function Get-ExDiagServer {
+    <# .SYNOPSIS  Exchange servers (without Edge) with generation derived from the build number. #>
+    [CmdletBinding()] param()
+    $rows = New-Object System.Collections.Generic.List[object]
+    foreach ($x in @(Get-ExchangeServer)) {
+        $role = [string](Read-ExDiagProp $x 'ServerRole')
+        if ($role -match 'Edge') { continue }
+        $ver = [string](Read-ExDiagProp $x 'AdminDisplayVersion')
+        $major = 0; $minor = 0; $build = 0
+        if ($ver -match '(\d+)\.(\d+) \(Build (\d+)') { $major = [int]$Matches[1]; $minor = [int]$Matches[2]; $build = [int]$Matches[3] }
+        $gen = 'unbekannt'
+        if ($major -eq 15 -and $minor -eq 0) { $gen = '2013' }
+        if ($major -eq 15 -and $minor -eq 1) { $gen = '2016' }
+        if ($major -eq 15 -and $minor -eq 2) { $gen = '2019' }
+        if ($major -eq 15 -and $minor -eq 2 -and $build -ge 2562) { $gen = 'SE' }
+        $rows.Add([pscustomobject]@{
+            Server = [string](Read-ExDiagProp $x 'Name'); Fqdn = [string](Read-ExDiagProp $x 'Fqdn'); Generation = $gen
+            Version = $ver; Rank = ($major * 100000 + $minor * 10000 + $build); Role = $role
+            Site = [string](Read-ExDiagProp $x 'Site'); Edition = [string](Read-ExDiagProp $x 'Edition')
+        })
+    }
+    return $rows.ToArray()
+}
+
+function Get-ExDiagEndpoint {
+    <#
+    .SYNOPSIS
+        URLs and authentication methods of all client endpoints, one row per server and protocol.
+    .DESCRIPTION
+        Default reads AD properties only (fast). -IncludeIisMetabase queries every server's IIS and adds
+        Extended Protection and the Basic/Windows/Forms/OAuth/ADFS switches.
+    #>
+    [CmdletBinding()]
+    param([switch]$IncludeIisMetabase)
+    $defs = @(
+        @{ P = 'MAPI';         C = 'Get-MapiVirtualDirectory' }
+        @{ P = 'EWS';          C = 'Get-WebServicesVirtualDirectory' }
+        @{ P = 'OAB';          C = 'Get-OabVirtualDirectory' }
+        @{ P = 'OWA';          C = 'Get-OwaVirtualDirectory' }
+        @{ P = 'ECP';          C = 'Get-EcpVirtualDirectory' }
+        @{ P = 'ActiveSync';   C = 'Get-ActiveSyncVirtualDirectory' }
+        @{ P = 'Autodiscover'; C = 'Get-AutodiscoverVirtualDirectory' }
+        @{ P = 'PowerShell';   C = 'Get-PowerShellVirtualDirectory' }
+    )
+    $rows   = New-Object System.Collections.Generic.List[object]
+    $errors = New-Object System.Collections.Generic.List[string]
+    $splat  = @{ ErrorAction = 'Stop' }
+    if (-not $IncludeIisMetabase) { $splat.ADPropertiesOnly = $true }
+
+    foreach ($d in $defs) {
+        $items = @()
+        try { $items = @(& $d.C @splat) } catch { $errors.Add(('{0}: {1}' -f $d.C, $_.Exception.Message)) }
+        foreach ($i in $items) {
+            $rows.Add([pscustomobject]@{
+                Server = [string](Read-ExDiagProp $i 'Server'); Protocol = $d.P; Name = [string](Read-ExDiagProp $i 'Name')
+                InternalHost = Get-ExDiagHost (Read-ExDiagProp $i 'InternalUrl'); ExternalHost = Get-ExDiagHost (Read-ExDiagProp $i 'ExternalUrl')
+                InternalUrl = [string](Read-ExDiagProp $i 'InternalUrl'); ExternalUrl = [string](Read-ExDiagProp $i 'ExternalUrl')
+                IISAuth = Join-ExDiagValue (Read-ExDiagProp $i 'IISAuthenticationMethods')
+                InternalAuth = Join-ExDiagValue (Read-ExDiagProp $i 'InternalAuthenticationMethods')
+                ExternalAuth = Join-ExDiagValue (Read-ExDiagProp $i 'ExternalAuthenticationMethods')
+                ExtendedProtection = [string](Read-ExDiagProp $i 'ExtendedProtectionTokenChecking')
+                Basic = Read-ExDiagProp $i 'BasicAuthentication'; Windows = Read-ExDiagProp $i 'WindowsAuthentication'
+                Forms = Read-ExDiagProp $i 'FormsAuthentication'; OAuth = Read-ExDiagProp $i 'OAuthAuthentication'
+                Adfs = Read-ExDiagProp $i 'AdfsAuthentication'; Extra = ''
+            })
+        }
+    }
+
+    $oa = @()
+    try { $oa = @(Get-OutlookAnywhere @splat) } catch { $errors.Add('Get-OutlookAnywhere: ' + $_.Exception.Message) }
+    foreach ($i in $oa) {
+        $rows.Add([pscustomobject]@{
+            Server = [string](Read-ExDiagProp $i 'Server'); Protocol = 'OutlookAnywhere'; Name = [string](Read-ExDiagProp $i 'Name')
+            InternalHost = Get-ExDiagHost (Read-ExDiagProp $i 'InternalHostname'); ExternalHost = Get-ExDiagHost (Read-ExDiagProp $i 'ExternalHostname')
+            InternalUrl = [string](Read-ExDiagProp $i 'InternalHostname'); ExternalUrl = [string](Read-ExDiagProp $i 'ExternalHostname')
+            IISAuth = Join-ExDiagValue (Read-ExDiagProp $i 'IISAuthenticationMethods')
+            InternalAuth = [string](Read-ExDiagProp $i 'InternalClientAuthenticationMethod')
+            ExternalAuth = [string](Read-ExDiagProp $i 'ExternalClientAuthenticationMethod')
+            ExtendedProtection = [string](Read-ExDiagProp $i 'ExtendedProtectionTokenChecking')
+            Basic = $null; Windows = $null; Forms = $null; OAuth = $null; Adfs = $null
+            Extra = 'SSLOffloading={0}; InternalRequireSsl={1}; ExternalRequireSsl={2}' -f (Read-ExDiagProp $i 'SSLOffloading'), (Read-ExDiagProp $i 'InternalClientsRequireSsl'), (Read-ExDiagProp $i 'ExternalClientsRequireSsl')
+        })
+    }
+
+    $cas = @()
+    try { $cas = @(Get-ClientAccessService -ErrorAction Stop) } catch { $errors.Add('Get-ClientAccessService: ' + $_.Exception.Message) }
+    foreach ($i in $cas) {
+        $uri = Read-ExDiagProp $i 'AutoDiscoverServiceInternalUri'
+        $rows.Add([pscustomobject]@{
+            Server = [string](Read-ExDiagProp $i 'Name'); Protocol = 'SCP'; Name = 'Autodiscover SCP'
+            InternalHost = Get-ExDiagHost $uri; ExternalHost = ''; InternalUrl = [string]$uri; ExternalUrl = ''
+            IISAuth = ''; InternalAuth = ''; ExternalAuth = ''; ExtendedProtection = ''
+            Basic = $null; Windows = $null; Forms = $null; OAuth = $null; Adfs = $null
+            Extra = 'SiteScope=' + (Join-ExDiagValue (Read-ExDiagProp $i 'AutoDiscoverSiteScope'))
+        })
+    }
+    return [pscustomobject]@{ Rows = $rows.ToArray(); Errors = $errors; MetabaseIncluded = [bool]$IncludeIisMetabase }
+}
+
+function Get-ExDiagCertificate {
+    <# .SYNOPSIS  Exchange certificates of every server (small, known server list -> one call per server). #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string[]]$Server)
+    $rows   = New-Object System.Collections.Generic.List[object]
+    $errors = New-Object System.Collections.Generic.List[string]
+    $now    = Get-Date
+    foreach ($s in $Server) {
+        $certs = @()
+        try { $certs = @(Get-ExchangeCertificate -Server $s -ErrorAction Stop) } catch { $errors.Add(('{0}: {1}' -f $s, $_.Exception.Message)) }
+        foreach ($c in $certs) {
+            $services = [string](Read-ExDiagProp $c 'Services')
+            $notAfter = Read-ExDiagProp $c 'NotAfter'
+            $days = $null
+            if ($notAfter) { $days = [int]([datetime]$notAfter - $now).TotalDays }
+            $rows.Add([pscustomobject]@{
+                Server = $s; Thumbprint = [string](Read-ExDiagProp $c 'Thumbprint'); Subject = [string](Read-ExDiagProp $c 'Subject')
+                Services = $services; HasIis = ($services -match 'IIS'); HasSmtp = ($services -match 'SMTP')
+                NotAfter = $notAfter; DaysLeft = $days; Status = [string](Read-ExDiagProp $c 'Status')
+                SelfSigned = Read-ExDiagProp $c 'IsSelfSigned'; Domains = Join-ExDiagValue (Read-ExDiagProp $c 'CertificateDomains')
+            })
+        }
+    }
+    return [pscustomobject]@{ Rows = $rows.ToArray(); Errors = $errors }
+}
+
+function Get-ExDiagAuthConfig {
+    <# .SYNOPSIS  OAuth (auth certificate, auth servers, partner applications), federation trust and related org settings. #>
+    [CmdletBinding()] param()
+    $errors = New-Object System.Collections.Generic.List[string]
+    $r = [ordered]@{
+        AuthCert = @(); Federation = @(); AuthServers = @(); PartnerApps = @(); IntraOrgConnectors = @(); OrgConfig = @()
+        Errors = $errors; CurrentAuthThumbprint = ''; OAuth2ClientProfileEnabled = $null
+    }
+    try {
+        $a = Get-AuthConfig -ErrorAction Stop
+        $r.CurrentAuthThumbprint = [string](Read-ExDiagProp $a 'CurrentCertificateThumbprint')
+        $r.AuthCert = @([pscustomobject]@{
+            Current = $r.CurrentAuthThumbprint; Next = [string](Read-ExDiagProp $a 'NextCertificateThumbprint')
+            Previous = [string](Read-ExDiagProp $a 'PreviousCertificateThumbprint')
+            NextEffectiveDate = Read-ExDiagProp $a 'NextCertificateEffectiveDate'
+            ServiceName = [string](Read-ExDiagProp $a 'ServiceName'); Realm = [string](Read-ExDiagProp $a 'Realm')
+        })
+    } catch { $errors.Add('Get-AuthConfig: ' + $_.Exception.Message) }
+
+    try {
+        $fed = New-Object System.Collections.Generic.List[object]
+        $ids = @{}
+        try {
+            foreach ($f in @(Get-FederatedOrganizationIdentifier -ErrorAction Stop)) {
+                $ids['x'] = 'Enabled={0}; AccountNamespace={1}; Domains={2}' -f (Read-ExDiagProp $f 'Enabled'), (Read-ExDiagProp $f 'AccountNamespace'), (Join-ExDiagValue (Read-ExDiagProp $f 'Domains'))
+            }
+        } catch { $errors.Add('Get-FederatedOrganizationIdentifier: ' + $_.Exception.Message) }
+        foreach ($t in @(Get-FederationTrust -ErrorAction Stop)) {
+            foreach ($slot in 'OrgCertificate', 'OrgNextCertificate', 'OrgPrevCertificate', 'TokenIssuerCertificate') {
+                $c = Read-ExDiagProp $t $slot
+                if ($null -eq $c) { continue }
+                $na = Read-ExDiagProp $c 'NotAfter'
+                $days = $null
+                if ($na) { $days = [int]([datetime]$na - (Get-Date)).TotalDays }
+                $fed.Add([pscustomobject]@{
+                    Trust = [string](Read-ExDiagProp $t 'Name'); Slot = $slot; Thumbprint = [string](Read-ExDiagProp $c 'Thumbprint')
+                    Subject = [string](Read-ExDiagProp $c 'Subject'); NotAfter = $na; DaysLeft = $days
+                    TokenIssuerUri = [string](Read-ExDiagProp $t 'TokenIssuerUri'); Identifier = [string]$ids['x']
+                })
+            }
+        }
+        $r.Federation = $fed.ToArray()
+    } catch { $errors.Add('Get-FederationTrust: ' + $_.Exception.Message) }
+
+    try { $r.AuthServers = @(Get-AuthServer -ErrorAction Stop | Select-Object Name, Type, Enabled, IsDefaultAuthorizationEndpoint, Realm, AuthMetadataUrl) } catch { $errors.Add('Get-AuthServer: ' + $_.Exception.Message) }
+    try { $r.PartnerApps = @(Get-PartnerApplication -ErrorAction Stop | Select-Object Name, Enabled, ApplicationIdentifier, Realm, AcceptSecurityIdentifierInformation) } catch { $errors.Add('Get-PartnerApplication: ' + $_.Exception.Message) }
+    try { $r.IntraOrgConnectors = @(Get-IntraOrganizationConnector -ErrorAction Stop | Select-Object Name, Enabled, TargetAddressDomains, DiscoveryEndpoint) } catch { $errors.Add('Get-IntraOrganizationConnector: ' + $_.Exception.Message) }
+    try {
+        $o = Get-OrganizationConfig -ErrorAction Stop
+        $r.OAuth2ClientProfileEnabled = Read-ExDiagProp $o 'OAuth2ClientProfileEnabled'
+        $r.OrgConfig = @([pscustomobject]@{
+            OAuth2ClientProfileEnabled = $r.OAuth2ClientProfileEnabled; MapiHttpEnabled = Read-ExDiagProp $o 'MapiHttpEnabled'
+            EwsEnabled = Read-ExDiagProp $o 'EwsEnabled'; DefaultAuthenticationPolicy = [string](Read-ExDiagProp $o 'DefaultAuthenticationPolicy')
+        })
+    } catch { $errors.Add('Get-OrganizationConfig: ' + $_.Exception.Message) }
+    return [pscustomobject]$r
+}
+
+function Get-ExDiagOabConfig {
+    <# .SYNOPSIS  OABs (distribution, generating mailbox), OAB assignment per database and policy, arbitration mailboxes. #>
+    [CmdletBinding()]
+    param($Servers = @())
+    $genByServer = @{}
+    foreach ($s in $Servers) { $genByServer[$s.Server.ToLower()] = $s }
+
+    $oabs = New-Object System.Collections.Generic.List[object]
+    $defaultName = ''
+    foreach ($o in @(Get-OfflineAddressBook)) {
+        $vd = New-Object System.Collections.Generic.List[string]
+        $vdServers = New-Object System.Collections.Generic.List[string]
+        foreach ($v in @(Read-ExDiagProp $o 'VirtualDirectories')) {
+            if ($null -eq $v) { continue }
+            $t = [string]$v
+            $vd.Add($t)
+            $vdServers.Add($t.Split('\')[0].ToLower())
+        }
+        if (Read-ExDiagProp $o 'IsDefault') { $defaultName = [string]$o.Name }
+        $oabs.Add([pscustomobject]@{
+            Name = [string](Read-ExDiagProp $o 'Name'); IsDefault = Read-ExDiagProp $o 'IsDefault'
+            GlobalWebDistributionEnabled = Read-ExDiagProp $o 'GlobalWebDistributionEnabled'
+            VirtualDirectories = ($vd -join ' | '); VDirServers = ($vdServers -join ',')
+            GeneratingMailbox = [string](Read-ExDiagProp $o 'GeneratingMailbox')
+            ShadowMailboxDistributionEnabled = Read-ExDiagProp $o 'ShadowMailboxDistributionEnabled'
+            AddressLists = Join-ExDiagValue (Read-ExDiagProp $o 'AddressLists'); Versions = Join-ExDiagValue (Read-ExDiagProp $o 'Versions')
+            LastTouchedTime = Read-ExDiagProp $o 'LastTouchedTime'
+        })
+    }
+
+    $dbs = New-Object System.Collections.Generic.List[object]
+    foreach ($d in @(Get-MailboxDatabase)) {
+        $explicit = [string](Read-ExDiagProp $d 'OfflineAddressBook')
+        $effective = $explicit; $source = 'Datenbank'
+        if (-not $explicit) { $effective = $defaultName; $source = 'Standard-OAB' }
+        $srv = [string](Read-ExDiagProp $d 'Server')
+        $gen = ''
+        if ($genByServer.ContainsKey($srv.ToLower())) { $gen = $genByServer[$srv.ToLower()].Generation }
+        $dbs.Add([pscustomobject]@{
+            Database = [string](Read-ExDiagProp $d 'Name'); Server = $srv; Generation = $gen
+            OfflineAddressBook = $explicit; EffectiveOab = $effective; Source = $source; Recovery = Read-ExDiagProp $d 'Recovery'
+        })
+    }
+
+    $abp = @()
+    try { $abp = @(Get-AddressBookPolicy -ErrorAction Stop | Select-Object Name, OfflineAddressBook, GlobalAddressList, RoomList) } catch { }
+
+    $arb = New-Object System.Collections.Generic.List[object]
+    foreach ($m in @(Get-Mailbox -Arbitration)) {
+        $srv = [string](Read-ExDiagProp $m 'ServerName')
+        $gen = ''; $rank = 0
+        if ($genByServer.ContainsKey($srv.ToLower())) { $gen = $genByServer[$srv.ToLower()].Generation; $rank = $genByServer[$srv.ToLower()].Rank }
+        $caps = Join-ExDiagValue (Read-ExDiagProp $m 'PersistedCapabilities')
+        $arb.Add([pscustomobject]@{
+            Name = [string](Read-ExDiagProp $m 'Name'); Database = [string](Read-ExDiagProp $m 'Database'); Server = $srv
+            Generation = $gen; Rank = $rank; OabGen = ($caps -like '*OABGen*'); Capabilities = $caps
+        })
+    }
+    return [pscustomobject]@{ Oabs = $oabs.ToArray(); Databases = $dbs.ToArray(); Policies = $abp; Arbitration = $arb.ToArray(); DefaultOab = $defaultName }
+}
+
+function Get-ExDiagServerSecurity {
+    <# .SYNOPSIS  NTLM/LSA settings, OS and boot time of all Exchange servers (one remoting call). #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string[]]$ComputerName)
+    $errors = New-Object System.Collections.Generic.List[string]
+    $raw = @()
+    try {
+        $raw = @(Invoke-Command -ComputerName $ComputerName -ErrorAction SilentlyContinue -ScriptBlock {
+            $lsa = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa' -ErrorAction SilentlyContinue
+            $msv = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa\MSV1_0' -ErrorAction SilentlyContinue
+            $os  = Get-CimInstance Win32_OperatingSystem
+            [pscustomobject]@{
+                LmCompatibilityLevel = $lsa.LmCompatibilityLevel
+                RestrictReceivingNTLMTraffic = $msv.RestrictReceivingNTLMTraffic; RestrictSendingNTLMTraffic = $msv.RestrictSendingNTLMTraffic
+                NtlmMinServerSec = $msv.NtlmMinServerSec; NtlmMinClientSec = $msv.NtlmMinClientSec
+                OS = $os.Caption; LastBoot = $os.LastBootUpTime
+            }
+        })
+    } catch { $errors.Add('Invoke-Command: ' + $_.Exception.Message) }
+    $rows = New-Object System.Collections.Generic.List[object]
+    foreach ($r in $raw) {
+        $rows.Add([pscustomobject]@{
+            Server = [string]$r.PSComputerName; LmCompatibilityLevel = $r.LmCompatibilityLevel
+            RestrictReceivingNTLMTraffic = $r.RestrictReceivingNTLMTraffic; RestrictSendingNTLMTraffic = $r.RestrictSendingNTLMTraffic
+            NtlmMinServerSec = $r.NtlmMinServerSec; NtlmMinClientSec = $r.NtlmMinClientSec; OS = $r.OS; LastBoot = $r.LastBoot
+        })
+    }
+    if ($rows.Count -lt $ComputerName.Count) { $errors.Add('nicht alle Server per Remoting erreichbar') }
+    return [pscustomobject]@{ Rows = $rows.ToArray(); Errors = $errors }
+}
+
+function Get-ExDiagSpn {
+    <# .SYNOPSIS  HTTP SPN owner per namespace host and ASA credential status per server. #>
+    [CmdletBinding()]
+    param([string[]]$HostName = @())
+    $errors = New-Object System.Collections.Generic.List[string]
+    $spn = New-Object System.Collections.Generic.List[object]
+    try {
+        Import-Module ActiveDirectory -ErrorAction Stop
+        foreach ($h in $HostName) {
+            if (-not $h) { continue }
+            $owners = @(Get-ADObject -LDAPFilter ('(servicePrincipalName=HTTP/{0})' -f $h) -Properties sAMAccountName)
+            $names = New-Object System.Collections.Generic.List[string]
+            foreach ($o in $owners) { $names.Add(('{0} ({1})' -f $o.sAMAccountName, $o.ObjectClass)) }
+            $spn.Add([pscustomobject]@{ Host = $h; Spn = ('HTTP/' + $h); OwnerCount = $owners.Count; Owner = ($names -join ', ') })
+        }
+    } catch { $errors.Add('SPN-Abfrage: ' + $_.Exception.Message) }
+
+    $asa = New-Object System.Collections.Generic.List[object]
+    try {
+        foreach ($c in @(Get-ClientAccessService -IncludeAlternateServiceAccountCredentialStatus -ErrorAction Stop)) {
+            $cfg = [string](Read-ExDiagProp $c 'AlternateServiceAccountConfiguration')
+            $asa.Add([pscustomobject]@{ Server = [string](Read-ExDiagProp $c 'Name'); HasCredential = ($cfg -match '\\'); Configuration = $cfg })
+        }
+    } catch { $errors.Add('ASA-Status: ' + $_.Exception.Message) }
+    return [pscustomobject]@{ Spn = $spn.ToArray(); Asa = $asa.ToArray(); Errors = $errors }
+}
+
+function Get-ExDiagInventory {
+    <# .SYNOPSIS  Runs all collectors and returns one inventory hashtable. Read-only. #>
+    [CmdletBinding()]
+    param([switch]$IncludeIisMetabase, [switch]$SkipServerSecurity)
+    $inv = @{ Errors = New-Object System.Collections.Generic.List[string] }
+
+    Write-ExDiagLog 'Server'
+    $inv.Servers = @(Get-ExDiagServer)
+    $names = New-Object System.Collections.Generic.List[string]
+    $fqdns = New-Object System.Collections.Generic.List[string]
+    foreach ($s in $inv.Servers) { $names.Add($s.Server); $fqdns.Add($s.Fqdn) }
+
+    Write-ExDiagLog 'Endpunkte und Authentifizierungsmethoden'
+    $ep = Get-ExDiagEndpoint -IncludeIisMetabase:$IncludeIisMetabase
+    $inv.Endpoints = $ep.Rows; $inv.MetabaseIncluded = $ep.MetabaseIncluded
+
+    Write-ExDiagLog 'Zertifikate'
+    $ce = Get-ExDiagCertificate -Server $names.ToArray()
+    $inv.Certificates = $ce.Rows
+
+    Write-ExDiagLog 'OAuth, Federation, Organisation'
+    $inv.Auth = Get-ExDiagAuthConfig
+
+    Write-ExDiagLog 'OAB, Datenbanken, Arbitration-Mailboxes'
+    $inv.Oab = Get-ExDiagOabConfig -Servers $inv.Servers
+
+    $hosts = @{}
+    foreach ($r in $inv.Endpoints) {
+        foreach ($h in $r.InternalHost, $r.ExternalHost) { if ($h) { $hosts[$h] = $true } }
+    }
+    Write-ExDiagLog 'SPN und ASA'
+    $sp = Get-ExDiagSpn -HostName @($hosts.Keys)
+    $inv.Spn = $sp.Spn; $inv.Asa = $sp.Asa
+
+    $inv.Security = @()
+    $secErrors = @()
+    if (-not $SkipServerSecurity) {
+        Write-ExDiagLog 'NTLM/LSA-Einstellungen der Server'
+        $se = Get-ExDiagServerSecurity -ComputerName $fqdns.ToArray()
+        $inv.Security = $se.Rows; $secErrors = $se.Errors
+    }
+    foreach ($e in $ep.Errors)       { $inv.Errors.Add('Endpunkte: ' + $e) }
+    foreach ($e in $ce.Errors)       { $inv.Errors.Add('Zertifikate: ' + $e) }
+    foreach ($e in $inv.Auth.Errors) { $inv.Errors.Add('Auth: ' + $e) }
+    foreach ($e in $sp.Errors)       { $inv.Errors.Add('SPN/ASA: ' + $e) }
+    foreach ($e in $secErrors)       { $inv.Errors.Add('Server-Sicherheit: ' + $e) }
+    return $inv
+}
+
+#endregion
+
+#region ---------- analysis ----------
+
+function Get-ExDiagFinding {
+    <#
+    .SYNOPSIS
+        Consistency checks across servers on the inventory. Pure function, no access to the environment.
+        Status: Bestätigt | Verdacht | Info | Ungeprüft | Ausgeschlossen
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Inventory, [int]$CertWarnDays = 60)
+    $inv = $Inventory
+    $f = New-Object System.Collections.Generic.List[object]
+
+    # --- F00 generations ---
+    $gens = Get-ExDiagGroup -Rows $inv.Servers -Property 'Generation'
+    $f.Add((New-ExDiagFinding 'F00' 'Server' 'Vorhandene Exchange-Generationen' 'Info' (Format-ExDiagGroup $gens) 'Get-ExchangeServer | ft Name,AdminDisplayVersion,ServerRole,Site'))
+
+    # --- endpoints by protocol ---
+    $byProto = @{}
+    foreach ($r in $inv.Endpoints) {
+        if (-not $byProto.ContainsKey($r.Protocol)) { $byProto[$r.Protocol] = New-Object System.Collections.Generic.List[object] }
+        $byProto[$r.Protocol].Add($r)
+    }
+    $hostDiff = New-Object System.Collections.Generic.List[string]
+    $authDiff = New-Object System.Collections.Generic.List[string]
+    $epDiff   = New-Object System.Collections.Generic.List[string]
+    $swDiff   = New-Object System.Collections.Generic.List[string]
+    $epSeen   = $false
+    foreach ($proto in $byProto.Keys) {
+        $rows = $byProto[$proto]
+        $g = Get-ExDiagGroup -Rows $rows -Property 'InternalHost', 'ExternalHost'
+        if ($g.Count -gt 1) { $hostDiff.Add(('{0}: {1}' -f $proto, (Format-ExDiagGroup $g))) }
+        if ($proto -eq 'SCP') { continue }
+        $g = Get-ExDiagGroup -Rows $rows -Property 'IISAuth', 'InternalAuth', 'ExternalAuth', 'Extra'
+        if ($g.Count -gt 1) { $authDiff.Add(('{0}: {1}' -f $proto, (Format-ExDiagGroup $g))) }
+        if (-not $inv.MetabaseIncluded) { continue }
+        $epSeen = $true
+        $g = Get-ExDiagGroup -Rows $rows -Property 'ExtendedProtection'
+        if ($g.Count -gt 1) { $epDiff.Add(('{0}: {1}' -f $proto, (Format-ExDiagGroup $g))) }
+        $g = Get-ExDiagGroup -Rows $rows -Property 'Basic', 'Windows', 'Forms', 'OAuth', 'Adfs'
+        if ($g.Count -gt 1) { $swDiff.Add(('{0}: {1}' -f $proto, (Format-ExDiagGroup $g))) }
+    }
+    $ts = 'Get-<Protokoll>VirtualDirectory -ADPropertiesOnly | ft Server,InternalUrl,ExternalUrl,*AuthenticationMethods'
+    $st = 'Ausgeschlossen'; if ($hostDiff.Count -gt 0) { $st = 'Bestätigt' }
+    $f.Add((New-ExDiagFinding 'F01' 'Endpunkte' 'Hostnamen je Protokoll auf allen Servern gleich' $st ($hostDiff -join ' ## ') $ts 'manuell: Set-<Protokoll>VirtualDirectory -InternalUrl/-ExternalUrl; Set-ClientAccessService -AutoDiscoverServiceInternalUri' 'IIS-Log, HttpProxy-Logs'))
+    $st = 'Ausgeschlossen'; if ($authDiff.Count -gt 0) { $st = 'Bestätigt' }
+    $f.Add((New-ExDiagFinding 'F02' 'Authentifizierung' 'Authentifizierungsmethoden je Protokoll auf allen Servern gleich' $st ($authDiff -join ' ## ') $ts 'manuell: Set-<Protokoll>VirtualDirectory -IISAuthenticationMethods/-InternalAuthenticationMethods; Set-OutlookAnywhere' 'IIS-Log (401-Substatus), Security 4625'))
+    $st = 'Ungeprüft'; $b = 'nur mit -IncludeIisMetabase'
+    if ($epSeen) { $st = 'Ausgeschlossen'; $b = '' }
+    if ($epDiff.Count -gt 0) { $st = 'Bestätigt'; $b = $epDiff -join ' ## ' }
+    $f.Add((New-ExDiagFinding 'F03' 'Authentifizierung' 'Extended Protection je Protokoll auf allen Servern gleich' $st $b 'ExchangeExtendedProtectionManagement.ps1 -ShowExtendedProtection' 'manuell: ExchangeExtendedProtectionManagement.ps1 (einheitlich für alle Server)' 'IIS-Log, HealthChecker'))
+    $st = 'Ungeprüft'; $b = 'nur mit -IncludeIisMetabase'
+    if ($epSeen) { $st = 'Ausgeschlossen'; $b = '' }
+    if ($swDiff.Count -gt 0) { $st = 'Bestätigt'; $b = $swDiff -join ' ## ' }
+    $f.Add((New-ExDiagFinding 'F04' 'Authentifizierung' 'Basic/Windows/Forms/OAuth/ADFS-Schalter auf allen Servern gleich' $st $b 'Get-OwaVirtualDirectory | fl Server,*Authentication*' 'manuell: Set-<Protokoll>VirtualDirectory'))
+
+    # --- OAuth on endpoints when modern auth is enabled ---
+    $st = 'Ausgeschlossen'; $b = 'OAuth2ClientProfileEnabled=' + $inv.Auth.OAuth2ClientProfileEnabled
+    $noOauth = New-Object System.Collections.Generic.List[string]
+    if ($inv.Auth.OAuth2ClientProfileEnabled) {
+        foreach ($r in $inv.Endpoints) {
+            if ($r.Protocol -notin 'MAPI', 'EWS', 'OAB', 'Autodiscover') { continue }
+            if (($r.InternalAuth + ',' + $r.IISAuth) -notmatch 'OAuth') { $noOauth.Add(('{0}/{1}' -f $r.Server, $r.Protocol)) }
+        }
+    }
+    if ($noOauth.Count -gt 0) { $st = 'Verdacht'; $b = 'Modern Auth aktiv, OAuth fehlt an: ' + ($noOauth -join ', ') }
+    $f.Add((New-ExDiagFinding 'F05' 'Authentifizierung' 'OAuth an MAPI/EWS/OAB/Autodiscover, wenn Modern Auth aktiv ist' $st $b 'Get-OrganizationConfig | fl OAuth2ClientProfileEnabled; Get-MapiVirtualDirectory | fl Server,*Auth*' 'manuell: OAuth an den VDirs ergänzen'))
+
+    # --- certificates ---
+    $certByServer = @{}; $certKey = @{}
+    foreach ($c in $inv.Certificates) {
+        if (-not $certByServer.ContainsKey($c.Server)) { $certByServer[$c.Server] = New-Object System.Collections.Generic.List[object] }
+        $certByServer[$c.Server].Add($c)
+        $certKey[($c.Server.ToLower() + '|' + $c.Thumbprint)] = $c
+    }
+    $hostsByServer = @{}
+    foreach ($r in $inv.Endpoints) {
+        if ($r.Protocol -eq 'SCP') { continue }
+        $k = $r.Server
+        if (-not $hostsByServer.ContainsKey($k)) { $hostsByServer[$k] = @{} }
+        foreach ($h in $r.InternalHost, $r.ExternalHost) { if ($h) { $hostsByServer[$k][$h] = $true } }
+    }
+    $expiry = New-Object System.Collections.Generic.List[string]
+    $expired = $false
+    $uncovered = New-Object System.Collections.Generic.List[string]
+    $iisRows = New-Object System.Collections.Generic.List[object]
+    foreach ($srv in $certByServer.Keys) {
+        $domains = New-Object System.Collections.Generic.List[string]
+        foreach ($c in $certByServer[$srv]) {
+            if (-not ($c.HasIis -or $c.HasSmtp)) { continue }
+            if ($null -ne $c.DaysLeft -and $c.DaysLeft -lt $CertWarnDays) {
+                $expiry.Add(('{0}: {1} ({2}) noch {3} Tage' -f $srv, $c.Thumbprint, $c.Services, $c.DaysLeft))
+                if ($c.DaysLeft -lt 0) { $expired = $true }
+            }
+            if (-not $c.HasIis) { continue }
+            if ($c.SelfSigned -and $c.Subject -match ('CN=' + [regex]::Escape($srv) + '$')) { continue }
+            $iisRows.Add($c)
+            foreach ($d in $c.Domains.Split(',')) { if ($d) { $domains.Add($d) } }
+        }
+        if (-not $hostsByServer.ContainsKey($srv)) { continue }
+        foreach ($h in $hostsByServer[$srv].Keys) {
+            if (-not (Test-ExDiagHostCovered -HostName $h -Domain $domains.ToArray())) { $uncovered.Add(('{0}: {1}' -f $srv, $h)) }
+        }
+    }
+    $tsCert = 'Get-ExchangeCertificate -Server <Server> | fl Thumbprint,Services,NotAfter,Status,CertificateDomains'
+    $st = 'Ausgeschlossen'; if ($expiry.Count -gt 0) { $st = 'Verdacht' }; if ($expired) { $st = 'Bestätigt' }
+    $f.Add((New-ExDiagFinding 'F06' 'Zertifikate' ('IIS-/SMTP-Zertifikate länger als {0} Tage gültig' -f $CertWarnDays) $st ($expiry -join ' ## ') $tsCert 'manuell: Zertifikat erneuern, Enable-ExchangeCertificate' 'Application: MSExchange Certificate 12017/12018'))
+    $st = 'Ausgeschlossen'; if ($uncovered.Count -gt 0) { $st = 'Bestätigt' }
+    $f.Add((New-ExDiagFinding 'F07' 'Zertifikate' 'Alle Endpunkt-Hostnamen vom IIS-Zertifikat des Servers abgedeckt' $st ($uncovered -join ' ## ') $tsCert 'manuell: Zertifikat mit passenden Namen bzw. URLs korrigieren'))
+    $g = Get-ExDiagGroup -Rows $iisRows -Property 'Thumbprint'
+    $st = 'Ausgeschlossen'; $b = ''
+    if ($g.Count -gt 1) { $st = 'Verdacht'; $b = Format-ExDiagGroup $g }
+    $f.Add((New-ExDiagFinding 'F08' 'Zertifikate' 'Gleiches IIS-Zertifikat auf allen Servern' $st $b $tsCert 'manuell: Zertifikat exportieren/importieren, Enable-ExchangeCertificate -Services IIS'))
+
+    # auth certificate
+    $st = 'Ungeprüft'; $b = 'Get-AuthConfig nicht lesbar'
+    $thumb = $inv.Auth.CurrentAuthThumbprint
+    if ($thumb) {
+        $missing = New-Object System.Collections.Generic.List[string]
+        $minDays = $null
+        foreach ($s in $inv.Servers) {
+            $k = $s.Server.ToLower() + '|' + $thumb
+            if (-not $certKey.ContainsKey($k)) { $missing.Add($s.Server); continue }
+            $minDays = $certKey[$k].DaysLeft
+        }
+        $st = 'Ausgeschlossen'; $b = 'Thumbprint {0}, Restlaufzeit {1} Tage' -f $thumb, $minDays
+        if ($null -ne $minDays -and $minDays -lt $CertWarnDays) { $st = 'Verdacht' }
+        if ($null -ne $minDays -and $minDays -lt 0) { $st = 'Bestätigt' }
+        if ($missing.Count -gt 0) { $st = 'Bestätigt'; $b = $b + '; fehlt auf: ' + ($missing -join ', ') }
+    }
+    $f.Add((New-ExDiagFinding 'F09' 'Zertifikate' 'OAuth-Zertifikat (Auth Certificate) gültig und auf allen Servern vorhanden' $st $b 'Get-AuthConfig | fl *Thumbprint*; Get-ExchangeCertificate -Thumbprint <T> -Server <Server>' 'manuell: MonitorExchangeAuthCertificate.ps1 (CSS-Exchange) bzw. Set-AuthConfig -NewCertificateThumbprint' 'Application: MSExchange OAuth 1008, 2004; HealthChecker'))
+
+    # federation certificate
+    $st = 'Info'; $b = 'kein Federation Trust'
+    $fedRows = @($inv.Auth.Federation)
+    if ($fedRows.Count -gt 0) {
+        $st = 'Ausgeschlossen'
+        $parts = New-Object System.Collections.Generic.List[string]
+        foreach ($c in $fedRows) {
+            $missing = New-Object System.Collections.Generic.List[string]
+            if ($c.Slot -ne 'TokenIssuerCertificate') {
+                foreach ($s in $inv.Servers) { if (-not $certKey.ContainsKey(($s.Server.ToLower() + '|' + $c.Thumbprint))) { $missing.Add($s.Server) } }
+            }
+            $parts.Add(('{0}: {1}, noch {2} Tage, fehlt auf [{3}]' -f $c.Slot, $c.Thumbprint, $c.DaysLeft, ($missing -join ',')))
+            if ($c.Slot -ne 'OrgCertificate') { continue }
+            if ($null -ne $c.DaysLeft -and $c.DaysLeft -lt $CertWarnDays) { $st = 'Verdacht' }
+            if ($null -ne $c.DaysLeft -and $c.DaysLeft -lt 0) { $st = 'Bestätigt' }
+            if ($missing.Count -gt 0) { $st = 'Bestätigt' }
+        }
+        $b = $parts -join ' ## '
+    }
+    $f.Add((New-ExDiagFinding 'F10' 'Zertifikate' 'Federation-Zertifikat gültig und auf allen Servern vorhanden' $st $b 'Get-FederationTrust | fl Org*Certificate,TokenIssuerUri; Test-FederationTrust; Get-FederatedOrganizationIdentifier' 'manuell: Set-FederationTrust -Thumbprint <neu>, danach -PublishFederationCertificate' 'Application: MSExchange Certificate Deployment 2006/2007'))
+
+    # --- OAB ---
+    $serverSet = @{}
+    foreach ($s in $inv.Servers) { $serverSet[$s.Server.ToLower()] = $true }
+    $gwd = New-Object System.Collections.Generic.List[string]
+    $defaults = 0
+    foreach ($o in $inv.Oab.Oabs) {
+        if ($o.IsDefault) { $defaults++ }
+        if ($o.GlobalWebDistributionEnabled) { continue }
+        $listed = @{}
+        foreach ($x in $o.VDirServers.Split(',')) { if ($x) { $listed[$x] = $true } }
+        $notListed = New-Object System.Collections.Generic.List[string]
+        foreach ($k in $serverSet.Keys) { if (-not $listed.ContainsKey($k)) { $notListed.Add($k) } }
+        $gwd.Add(('{0}: feste VDir-Liste, nicht enthalten: [{1}]' -f $o.Name, ($notListed -join ',')))
+    }
+    $st = 'Ausgeschlossen'; if ($gwd.Count -gt 0) { $st = 'Bestätigt' }
+    $f.Add((New-ExDiagFinding 'F11' 'OAB' 'GlobalWebDistributionEnabled an allen OABs' $st ($gwd -join ' ## ') 'Get-OfflineAddressBook | fl Name,IsDefault,GlobalWebDistributionEnabled,VirtualDirectories' 'Set-OabDiagWebDistribution -Identity <OAB> (OabDiag)' 'Outlook: E-Mail-AutoKonfiguration testen; HttpProxy\Oab'))
+    $st = 'Ausgeschlossen'; if ($defaults -ne 1) { $st = 'Bestätigt' }
+    $f.Add((New-ExDiagFinding 'F12' 'OAB' 'Genau ein Standard-OAB' $st ('Standard-OABs: {0} ({1})' -f $defaults, $inv.Oab.DefaultOab) 'Get-OfflineAddressBook | ft Name,IsDefault' 'manuell: Set-OfflineAddressBook <OAB> -IsDefault $true'))
+
+    $dbRows = New-Object System.Collections.Generic.List[object]
+    foreach ($d in $inv.Oab.Databases) { if (-not $d.Recovery) { $dbRows.Add($d) } }
+    $g = @{}
+    foreach ($d in $dbRows) {
+        $k = 'OAB={0} ({1})' -f $d.EffectiveOab, $d.Source
+        if (-not $g.ContainsKey($k)) { $g[$k] = New-Object System.Collections.Generic.List[string] }
+        $g[$k].Add(('{0}@{1}/{2}' -f $d.Database, $d.Server, $d.Generation))
+    }
+    $st = 'Ausgeschlossen'; if ($g.Count -gt 1) { $st = 'Verdacht' }
+    $f.Add((New-ExDiagFinding 'F13' 'OAB' 'OAB-Zuweisung auf Datenbankebene einheitlich' $st (Format-ExDiagGroup $g) 'Get-MailboxDatabase | ft Name,Server,OfflineAddressBook; Get-AddressBookPolicy | ft Name,OfflineAddressBook' 'Set-ExDiagDatabaseOab -Database <DB> -OfflineAddressBook <OAB>'))
+
+    # --- arbitration mailboxes ---
+    $maxRank = 0
+    foreach ($s in $inv.Servers) { if ($s.Rank -gt $maxRank) { $maxRank = $s.Rank } }
+    $old = New-Object System.Collections.Generic.List[string]
+    $oabGen = New-Object System.Collections.Generic.List[string]
+    foreach ($m in $inv.Oab.Arbitration) {
+        if ($m.OabGen) { $oabGen.Add(('{0}@{1}/{2}' -f $m.Name, $m.Server, $m.Generation)) }
+        if ($m.Rank -gt 0 -and $m.Rank -lt $maxRank) { $old.Add(('{0}@{1}/{2}' -f $m.Name, $m.Server, $m.Generation)) }
+    }
+    $st = 'Ausgeschlossen'; if ($old.Count -gt 0) { $st = 'Verdacht' }
+    $f.Add((New-ExDiagFinding 'F14' 'Arbitration' 'Arbitration-Mailboxes auf der neuesten Server-Version' $st ($old -join ', ') 'Get-Mailbox -Arbitration | ft Name,ServerName,Database,PersistedCapabilities' 'manuell: New-MoveRequest -TargetDatabase <SE-DB> (vor Abbau der Altserver)' 'Get-MoveRequestStatistics'))
+    $st = 'Ausgeschlossen'; if ($oabGen.Count -ne 1) { $st = 'Bestätigt' }
+    $f.Add((New-ExDiagFinding 'F15' 'Arbitration' 'Genau eine Mailbox mit OABGen' $st ($oabGen -join ', ') 'Get-Mailbox -Arbitration | ? {$_.PersistedCapabilities -like "*OABGen*"}' 'manuell: Set-Mailbox -Arbitration <Mailbox> -OABGen $true/$false' 'Application 17001/17002/17004 -> Invoke-OabDiagnostics'))
+
+    # --- NTLM / LSA ---
+    $st = 'Ungeprüft'; $b = 'Server nicht abgefragt'
+    if (@($inv.Security).Count -gt 0) {
+        $g = Get-ExDiagGroup -Rows $inv.Security -Property 'LmCompatibilityLevel', 'RestrictReceivingNTLMTraffic', 'RestrictSendingNTLMTraffic', 'NtlmMinServerSec', 'NtlmMinClientSec'
+        $st = 'Ausgeschlossen'; $b = Format-ExDiagGroup $g
+        if ($g.Count -gt 1) { $st = 'Verdacht' }
+    }
+    $f.Add((New-ExDiagFinding 'F16' 'Authentifizierung' 'NTLM-/LSA-Einstellungen auf allen Servern gleich' $st $b 'Get-ItemProperty HKLM:\SYSTEM\CurrentControlSet\Control\Lsa, ...\Lsa\MSV1_0 (je Server); gpresult /h' 'manuell per GPO' 'Microsoft-Windows-NTLM/Operational 4001-4004, 8001-8004'))
+
+    # --- SPN / ASA ---
+    $withSpn = New-Object System.Collections.Generic.List[string]
+    $dup = New-Object System.Collections.Generic.List[string]
+    foreach ($s in $inv.Spn) {
+        if ($s.OwnerCount -ge 1) { $withSpn.Add(('{0} -> {1}' -f $s.Spn, $s.Owner)) }
+        if ($s.OwnerCount -gt 1) { $dup.Add($s.Spn) }
+    }
+    $noAsa = New-Object System.Collections.Generic.List[string]
+    foreach ($a in $inv.Asa) { if (-not $a.HasCredential) { $noAsa.Add($a.Server) } }
+    $st = 'Info'; $b = 'kein HTTP-SPN für die Namespaces: Clients verwenden NTLM'
+    if ($withSpn.Count -gt 0) { $st = 'Ausgeschlossen'; $b = ($withSpn -join '; ') }
+    if ($withSpn.Count -gt 0 -and $noAsa.Count -gt 0) { $st = 'Bestätigt'; $b = $b + ' ## ASA fehlt auf: ' + ($noAsa -join ', ') }
+    if ($dup.Count -gt 0) { $st = 'Bestätigt'; $b = $b + ' ## doppelte SPNs: ' + ($dup -join ', ') }
+    $f.Add((New-ExDiagFinding 'F17' 'Kerberos' 'SPN und ASA-Anmeldedaten passen zusammen' $st $b 'setspn -Q HTTP/<Host>; Get-ClientAccessService -IncludeAlternateServiceAccountCredentialStatus | fl Name,Alternate*' 'manuell: RollAlternateServiceAccountPassword.ps1 -ToSpecificServer <Server> -CopyFrom <Server>' 'System: Kerberos 4 (KRB_AP_ERR_MODIFIED); klist'))
+
+    $order = @{ 'Bestätigt' = 0; 'Verdacht' = 1; 'Ungeprüft' = 2; 'Info' = 3; 'Ausgeschlossen' = 4 }
+    $sorted = New-Object System.Collections.Generic.List[object]
+    foreach ($level in 0..4) {
+        foreach ($x in $f) { if ($order[$x.Status] -eq $level) { $sorted.Add($x) } }
+    }
+    return $sorted.ToArray()
+}
+
+#endregion
+
+#region ---------- HealthChecker ----------
+
+function Invoke-ExDiagHealthChecker {
+    <#
+    .SYNOPSIS
+        Runs the CSS-Exchange HealthChecker.ps1 against the given servers and builds its HTML report.
+    .DESCRIPTION
+        The script file must carry a valid Microsoft Authenticode signature, otherwise nothing is executed.
+        -Download fetches the latest release from GitHub (asks for confirmation).
+    #>
+    [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'Medium')]
+    param(
+        [Parameter(Mandatory)][string]$ScriptPath,
+        [Parameter(Mandatory)][string[]]$Server,
+        [Parameter(Mandatory)][string]$OutputPath,
+        [switch]$Download
+    )
+    if (-not (Test-Path $OutputPath)) { New-Item -ItemType Directory -Path $OutputPath -Force | Out-Null }
+    if (-not (Test-Path $ScriptPath) -and $Download) {
+        if ($PSCmdlet.ShouldProcess($script:HealthCheckerUri, ('HealthChecker.ps1 herunterladen nach {0}' -f $ScriptPath))) {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+            Invoke-WebRequest -Uri $script:HealthCheckerUri -OutFile $ScriptPath -UseBasicParsing
+        }
+    }
+    if (-not (Test-Path $ScriptPath)) { throw ('HealthChecker.ps1 nicht gefunden: {0}' -f $ScriptPath) }
+    $sig = Get-AuthenticodeSignature -FilePath $ScriptPath
+    if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') {
+        throw ('Signatur von HealthChecker.ps1 nicht gültig ({0}) - Ausführung abgebrochen.' -f $sig.Status)
+    }
+    if (-not $PSCmdlet.ShouldProcess(($Server -join ', '), 'HealthChecker.ps1 ausführen (nur lesend)')) { return }
+    Write-ExDiagLog ('HealthChecker gegen: {0}' -f ($Server -join ', '))
+    & $ScriptPath -Server $Server -OutputFilePath $OutputPath -SkipVersionCheck
+    & $ScriptPath -BuildHtmlServersReport -XMLDirectoryPath $OutputPath -HtmlReportFile 'HealthChecker-Report.html' -OutputFilePath $OutputPath -SkipVersionCheck
+    return @(Get-ChildItem -Path $OutputPath -File | Sort-Object LastWriteTime -Descending | Select-Object Name, Length, LastWriteTime)
+}
+
+#endregion
+
+#region ---------- output ----------
+
+function Export-ExDiagReport {
+    <# .SYNOPSIS  Writes one HTML report and one CSV per table. #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Inventory,
+        [Parameter(Mandatory)]$Finding,
+        $OabMatrix = @(),
+        [Parameter(Mandatory)][string]$OutputPath
+    )
+    if (-not (Test-Path $OutputPath)) { New-Item -ItemType Directory -Path $OutputPath -Force | Out-Null }
+    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    $sections = @(
+        @{ T = 'Befunde (Konsistenz)';            N = 'Findings';      R = @($Finding) }
+        @{ T = 'OAB-Eingrenzung (Event 17004)';   N = 'OabMatrix';     R = @($OabMatrix) }
+        @{ T = 'Server';                          N = 'Servers';       R = @($Inventory.Servers) }
+        @{ T = 'Endpunkte und Authentifizierung'; N = 'Endpoints';     R = @($Inventory.Endpoints) }
+        @{ T = 'Zertifikate';                     N = 'Certificates';  R = @($Inventory.Certificates) }
+        @{ T = 'OAuth-Zertifikat';                N = 'AuthCert';      R = @($Inventory.Auth.AuthCert) }
+        @{ T = 'Federation';                      N = 'Federation';    R = @($Inventory.Auth.Federation) }
+        @{ T = 'Auth-Server';                     N = 'AuthServers';   R = @($Inventory.Auth.AuthServers) }
+        @{ T = 'Partneranwendungen';              N = 'PartnerApps';   R = @($Inventory.Auth.PartnerApps) }
+        @{ T = 'Intra-Organization Connectors';   N = 'IntraOrg';      R = @($Inventory.Auth.IntraOrgConnectors) }
+        @{ T = 'Organisation';                    N = 'OrgConfig';     R = @($Inventory.Auth.OrgConfig) }
+        @{ T = 'Offline-Adressbücher';            N = 'Oabs';          R = @($Inventory.Oab.Oabs) }
+        @{ T = 'OAB je Datenbank';                N = 'DatabaseOab';   R = @($Inventory.Oab.Databases) }
+        @{ T = 'Address Book Policies';           N = 'Policies';      R = @($Inventory.Oab.Policies) }
+        @{ T = 'Arbitration-Mailboxes';           N = 'Arbitration';   R = @($Inventory.Oab.Arbitration) }
+        @{ T = 'SPN';                             N = 'Spn';           R = @($Inventory.Spn) }
+        @{ T = 'ASA';                             N = 'Asa';           R = @($Inventory.Asa) }
+        @{ T = 'NTLM/LSA je Server';              N = 'Security';      R = @($Inventory.Security) }
+    )
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append('<!DOCTYPE html><html><head><meta charset="utf-8"><title>ExDiag</title><style>')
+    [void]$sb.Append('body{font-family:Segoe UI,Arial,sans-serif;font-size:13px;margin:24px}h1{font-size:20px}h2{font-size:15px;margin-top:28px;border-bottom:2px solid #e3000f}')
+    [void]$sb.Append('table{border-collapse:collapse;width:100%}th{background:#e3000f;color:#fff;text-align:left}th,td{border:1px solid #ccc;padding:3px 6px;vertical-align:top;word-break:break-word}')
+    [void]$sb.Append('</style></head><body>')
+    [void]$sb.Append(('<h1>Exchange-Koexistenz: Inventar und Befunde ({0:dd.MM.yyyy HH:mm})</h1>' -f (Get-Date)))
+    foreach ($s in $sections) {
+        [void]$sb.Append(('<h2>{0}</h2>' -f $s.T))
+        if ($s.R.Count -eq 0) { [void]$sb.Append('<p>keine Daten</p>'); continue }
+        [void]$sb.Append((($s.R | ConvertTo-Html -Fragment) -join "`r`n"))
+        $s.R | Export-Csv -Path (Join-Path $OutputPath ('ExDiag-{0}-{1}.csv' -f $s.N, $stamp)) -Delimiter ';' -Encoding UTF8 -NoTypeInformation
+    }
+    if ($Inventory.Errors.Count -gt 0) {
+        [void]$sb.Append('<h2>Nicht ausgeführte Abfragen</h2><ul>')
+        foreach ($e in $Inventory.Errors) { [void]$sb.Append(('<li>{0}</li>' -f [System.Net.WebUtility]::HtmlEncode($e))) }
+        [void]$sb.Append('</ul>')
+    }
+    [void]$sb.Append('</body></html>')
+    $file = Join-Path $OutputPath ('ExDiag-Report-{0}.html' -f $stamp)
+    Set-Content -Path $file -Value $sb.ToString() -Encoding UTF8
+    Write-ExDiagLog ('Bericht: {0}' -f $file)
+    return $file
+}
+
+#endregion
+
+#region ---------- fix ----------
+
+function Set-ExDiagDatabaseOab {
+    <#
+    .SYNOPSIS
+        Assigns an OAB at database level. Assignment before/after is saved; prompts for confirmation.
+    #>
+    [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
+    param(
+        [Parameter(Mandatory)][string]$Database,
+        [Parameter(Mandatory)][string]$OfflineAddressBook,
+        [string]$OutputPath = (Join-Path $env:TEMP 'ExDiag')
+    )
+    $bp  = Join-Path $OutputPath ('Backup\{0}_SetDatabaseOab' -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
+    $get = { $d = Get-MailboxDatabase -Identity $Database; @{ Database = [string]$d.Name; Server = [string]$d.Server; OfflineAddressBook = [string]$d.OfflineAddressBook } }
+    $before = & $get
+    Save-ExDiagSnapshot -BackupPath $bp -Action 'SetDatabaseOab' -Stage before -Data $before | Out-Null
+    if (-not $PSCmdlet.ShouldProcess($Database, ("OfflineAddressBook von '{0}' auf '{1}' setzen" -f $before.OfflineAddressBook, $OfflineAddressBook))) { return }
+    Set-MailboxDatabase -Identity $Database -OfflineAddressBook $OfflineAddressBook -Confirm:$false
+    Save-ExDiagSnapshot -BackupPath $bp -Action 'SetDatabaseOab' -Stage after -Data (& $get) | Out-Null
+}
+
+#endregion
+
+#region ---------- entry ----------
+
+function Invoke-ExDiagnostics {
+    <#
+    .SYNOPSIS
+        Full read-only run: session -> inventory -> findings -> optional OAB deep dive and HealthChecker -> report.
+    .EXAMPLE
+        Invoke-ExDiagnostics -OutputPath C:\Temp\ExDiag -IncludeIisMetabase -IncludeOabDeepDive |
+            Format-Table Id,Status,Pruefung,Befund -Wrap
+    .EXAMPLE
+        Invoke-ExDiagnostics -OutputPath C:\Temp\ExDiag -HealthCheckerPath C:\Scripts\HealthChecker.ps1
+    #>
+    [CmdletBinding()]
+    param(
+        [string]$OutputPath = (Join-Path $env:TEMP 'ExDiag'),
+        [ValidateSet('Auto', 'Existing', 'Remote', 'SnapIn')][string]$SessionMethod = 'Auto',
+        [string]$Server,
+        [switch]$IncludeIisMetabase,
+        [switch]$SkipServerSecurity,
+        [switch]$IncludeOabDeepDive,
+        [int]$Hours = 48,
+        [string]$HealthCheckerPath,
+        [int]$CertWarnDays = 60
+    )
+    if (-not (Test-Path $OutputPath)) { New-Item -ItemType Directory -Path $OutputPath -Force | Out-Null }
+    $mode = Initialize-ExDiagSession -Method $SessionMethod -Server $Server
+    Write-ExDiagLog ('Exchange-Sitzung: {0}' -f $mode)
+
+    $inv      = Get-ExDiagInventory -IncludeIisMetabase:$IncludeIisMetabase -SkipServerSecurity:$SkipServerSecurity
+    $findings = Get-ExDiagFinding -Inventory $inv -CertWarnDays $CertWarnDays
+
+    $oabMatrix = @()
+    if ($IncludeOabDeepDive) {
+        $oabModule = Join-Path $PSScriptRoot 'OabDiag.psm1'
+        try {
+            Import-Module $oabModule -ErrorAction Stop -DisableNameChecking
+            $oabMatrix = @(Invoke-OabDiagnostics -Hours $Hours -OutputPath (Join-Path $OutputPath 'OabDiag'))
+        } catch { $inv.Errors.Add('OAB-Eingrenzung: ' + $_.Exception.Message) }
+    }
+
+    if ($HealthCheckerPath) {
+        $fq = New-Object System.Collections.Generic.List[string]
+        foreach ($s in $inv.Servers) { $fq.Add($s.Server) }
+        try { Invoke-ExDiagHealthChecker -ScriptPath $HealthCheckerPath -Server $fq.ToArray() -OutputPath (Join-Path $OutputPath 'HealthChecker') -Confirm:$false | Out-Null }
+        catch { $inv.Errors.Add('HealthChecker: ' + $_.Exception.Message) }
+    }
+
+    Export-ExDiagReport -Inventory $inv -Finding $findings -OabMatrix $oabMatrix -OutputPath $OutputPath | Out-Null
+    foreach ($e in $inv.Errors) { Write-ExDiagLog $e 'WARN' }
+    return $findings
+}
+
+#endregion
+
+Export-ModuleMember -Function Initialize-ExDiagSession, Get-ExDiagServer, Get-ExDiagEndpoint, Get-ExDiagCertificate, Get-ExDiagAuthConfig,
+    Get-ExDiagOabConfig, Get-ExDiagServerSecurity, Get-ExDiagSpn, Get-ExDiagInventory, Get-ExDiagFinding,
+    Invoke-ExDiagHealthChecker, Export-ExDiagReport, Set-ExDiagDatabaseOab, Invoke-ExDiagnostics

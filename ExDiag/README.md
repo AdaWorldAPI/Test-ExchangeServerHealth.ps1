@@ -1,0 +1,210 @@
+# ExDiag / OabDiag – Diagnose für die Koexistenz Exchange 2016 / SE
+
+Zwei PowerShell-Module (PS 5.1) im selben Ordner:
+
+| Datei | Inhalt |
+|---|---|
+| `ExDiag.psm1` | Sitzung (EMS, Remote PowerShell, Snap-in), Inventar aller Server, Konsistenzbefunde, Aufruf des HealthChecker, HTML-Bericht |
+| `OabDiag.psm1` | Eingrenzung von OAB-Event 17004 über Events und AD-Prüfungen, Fix-Funktionen |
+
+**Stand:** Beide Module sind gegen keine Exchange-/AD-Umgebung gelaufen und nicht durch einen PowerShell-Parser geprüft. Erst im Testtenant laden.
+
+## ExDiag – Inventar und Konsistenz
+
+```powershell
+Import-Module .\ExDiag.psm1
+$f = Invoke-ExDiagnostics -OutputPath C:\Temp\ExDiag -IncludeIisMetabase -IncludeOabDeepDive
+$f | Format-Table Id,Status,Pruefung,Befund -Wrap
+```
+
+Ausgabe: `ExDiag-Report-*.html` (alle Tabellen in einer Datei), je Tabelle eine CSV, Unterordner `OabDiag` und `HealthChecker`.
+
+| Schalter | Wirkung |
+|---|---|
+| `-SessionMethod Auto/Existing/Remote/SnapIn`, `-Server` | Auto nimmt vorhandene Cmdlets, sonst Remote PowerShell (Kerberos), sonst das Snap-in. Das Snap-in umgeht RBAC und ist nur der Ausweg, wenn Remote PowerShell nicht geht. |
+| `-IncludeIisMetabase` | fragt IIS jedes Servers ab (langsamer); liefert Extended Protection und die Basic/Windows/Forms/OAuth/ADFS-Schalter |
+| `-SkipServerSecurity` | lässt die Registry-Abfrage (NTLM/LSA) per WinRM weg |
+| `-IncludeOabDeepDive`, `-Hours` | hängt `Invoke-OabDiagnostics` an |
+| `-HealthCheckerPath` | führt `HealthChecker.ps1` gegen alle Server aus und baut dessen HTML-Bericht |
+| `-CertWarnDays` | Schwelle für Zertifikatsablauf, Standard 60 |
+
+### Was eingesammelt wird
+
+| Funktion | Inhalt |
+|---|---|
+| `Get-ExDiagServer` | Server, Version, Generation (2013/2016/2019/SE aus dem Build), Standort |
+| `Get-ExDiagEndpoint` | MAPI, EWS, OAB, OWA, ECP, ActiveSync, Autodiscover, PowerShell, Outlook Anywhere, SCP: URLs, Hostnamen, IIS-/interne/externe Authentifizierungsmethoden |
+| `Get-ExDiagCertificate` | Zertifikate je Server: Dienste, Ablauf, Status, Namen |
+| `Get-ExDiagAuthConfig` | OAuth-Zertifikat (aktuell/nächstes/vorheriges), Federation Trust mit Zertifikaten, Federated Organization Identifier, Auth-Server, Partneranwendungen, Intra-Organization Connectors, Organisationsschalter |
+| `Get-ExDiagOabConfig` | OABs mit `GlobalWebDistributionEnabled`, VDir-Liste, GeneratingMailbox; OAB je Datenbank (explizit oder Standard); Address Book Policies; Arbitration-Mailboxes mit Server-Generation |
+| `Get-ExDiagServerSecurity` | LmCompatibilityLevel, NTLM-Einschränkungen, Bootzeit |
+| `Get-ExDiagSpn` | HTTP-SPN je Namespace-Host, ASA-Status je Server |
+
+### Befunde (`Get-ExDiagFinding`)
+
+| Id | Prüfung | Fix |
+|---|---|---|
+| F00 | vorhandene Generationen | – |
+| F01 | Hostnamen je Protokoll auf allen Servern gleich (inkl. SCP) | manuell |
+| F02 | Authentifizierungsmethoden je Protokoll gleich (inkl. Outlook Anywhere, SSL-Offloading) | manuell |
+| F03 | Extended Protection gleich (nur mit `-IncludeIisMetabase`) | manuell |
+| F04 | Basic/Windows/Forms/OAuth/ADFS-Schalter gleich (nur mit `-IncludeIisMetabase`) | manuell |
+| F05 | OAuth an MAPI/EWS/OAB/Autodiscover, wenn Modern Auth aktiv | manuell |
+| F06 | IIS-/SMTP-Zertifikate laufen nicht innerhalb der Schwelle ab | manuell |
+| F07 | Endpunkt-Hostnamen vom IIS-Zertifikat des Servers abgedeckt | manuell |
+| F08 | gleiches IIS-Zertifikat auf allen Servern | manuell |
+| F09 | OAuth-Zertifikat gültig und auf allen Servern vorhanden | manuell |
+| F10 | Federation-Zertifikat gültig und auf allen Servern vorhanden | manuell |
+| F11 | `GlobalWebDistributionEnabled` an allen OABs; bei fester Liste die fehlenden Server | `Set-OabDiagWebDistribution` |
+| F12 | genau ein Standard-OAB | manuell |
+| F13 | OAB-Zuweisung auf Datenbankebene einheitlich | `Set-ExDiagDatabaseOab` |
+| F14 | Arbitration-Mailboxes auf der neuesten Version | manuell |
+| F15 | genau eine OABGen-Mailbox | manuell |
+| F16 | NTLM-/LSA-Einstellungen auf allen Servern gleich | GPO |
+| F17 | SPN und ASA passen zusammen; ohne SPN nur Hinweis „NTLM" | manuell |
+
+Status wie in der OAB-Matrix, zusätzlich **Info**. `Get-ExDiagFinding` arbeitet nur auf dem Inventar und greift nicht auf die Umgebung zu.
+
+### HealthChecker
+
+`Invoke-ExDiagHealthChecker` startet das Skript nur mit gültiger Microsoft-Signatur. `-Download` holt die aktuelle Fassung von GitHub und fragt vorher nach. Die Ergebnisse des HealthChecker stehen in dessen eigenem HTML-Bericht; ExDiag wertet sie nicht aus und übernimmt sie nicht in die Befundtabelle.
+
+### Grenzen von ExDiag
+
+- Über Remote PowerShell kommen Objekte deserialisiert an; alle Eigenschaften werden deshalb über den Namen gelesen, fehlende bleiben leer.
+- Ohne `-IncludeIisMetabase` stammen die Werte aus dem AD und können vom IIS abweichen.
+- Zertifikatsabdeckung prüft exakte Namen und einstufige Platzhalter.
+- Transport (Connectors, TLS-Zertifikatsnamen) und Hybrid-Assistent sind nicht enthalten.
+
+---
+
+# OabDiag – Eingrenzung von OAB-Fehlern (Event 17004)
+
+PowerShell-Modul für PS 5.1. Es sammelt Events und Zustände ein, wertet sie über Regeln aus und liefert eine Matrix mit Status, Befund, Troubleshooting-Schritt und Fix je Hypothese. Die Diagnose ändert nichts. Änderungen laufen nur über eigene Fix-Funktionen mit Sicherung vorher/nachher und Rückfrage.
+
+
+## Voraussetzungen
+
+- Exchange Management Shell auf einem Exchange-Server, RSAT-Modul `ActiveDirectory`
+- Leserechte auf Exchange-Konfiguration, AD-ACLs und Eventlogs (Exchange-Server und DCs)
+- WinRM zu den DCs (Registry-Abfrage) und zum generierenden Server (Bootzeit, OAB-Dateien)
+- Datei ist UTF-8 mit BOM gespeichert; so bleiben Umlaute in PS 5.1 erhalten
+
+## Ablauf
+
+```powershell
+Import-Module .\OabDiag.psm1
+$m = Invoke-OabDiagnostics -Hours 72 -OutputPath C:\Temp\OabDiag
+$m | Format-Table Id,Status,Hypothese,Befund -Wrap
+$m | Where-Object Status -ne 'Ausgeschlossen' | Format-List Id,Hypothese,Befund,AbhaengigVon,Troubleshooting,Fix,Logs
+```
+
+Ausgabe im Zielordner: `OabDiag-Matrix-*.csv` (Semikolon, für Excel), `OabDiag-Events-*.csv`, `OabDiag-State-*.json`.
+
+Schalter: `-Sid` (SID aus dem Event vorgeben), `-IncludeSecurityLog` (4625 vom Exchange-Server), `-SkipDcRegistry`, `-SkipAuthz`.
+
+## Funktionen
+
+| Funktion | Zweck | Ändert etwas |
+|---|---|---|
+| `Invoke-OabDiagnostics` | Gesamtlauf: Kontext → Events → Prüfungen → Matrix | nein |
+| `Get-OabDiagContext` | OABs, OABGen-Mailbox, generierender Server, Konto, DCs | nein |
+| `Get-OabDiagEvents` | Events von Exchange-Server und DCs, eine Abfrage je Rechner und Log | nein |
+| `Get-OabDiagState` | alle Prüfungen, Ergebnis als flache Hashtable (`$null` = nicht geprüft) | nein |
+| `Get-OabDiagMatrix` | Regelauswertung auf dem Zustand; ohne Umgebung testbar | nein |
+| `Test-OabDiagAuthz` | ruft `AuthzInitializeContextFromSid` direkt auf (derselbe Aufruf wie im Event) | nein |
+| `Enable-OabDiagInheritance` | Vererbung an einem AD-Objekt einschalten | ja |
+| `Add-OabDiagTokenGroupsAce` | Standard-Eintrag der WAAG am Domänenkopf wiederherstellen | ja |
+| `Add-OabDiagWaagMember` | „Exchange Servers" in die WAAG aufnehmen | ja |
+| `Set-OabDiagWebDistribution` | VDir-Liste leeren, globale Verteilung einschalten | ja |
+| `Restore-OabDiagAcl` | DACL aus einem „before"-Snapshot zurückschreiben | ja |
+| `Invoke-OabDiagRegeneration` | Generierung anstoßen und auf 17002/17004 warten | stößt Generierung an |
+
+## Matrix
+
+Spalten: `Id`, `Bereich`, `Hypothese`, `Status`, `Befund`, `AbhaengigVon`, `Troubleshooting`, `Fix`, `Logs`.
+
+Status: **Bestätigt** (Befund liegt vor), **Verdacht** (Indiz, nicht eindeutig), **Ungeprüft** (Prüfung nicht möglich, Grund steht in den WARN-Zeilen), **Ausgeschlossen**.
+
+| Id | Hypothese | Kombination, die zu „Bestätigt"/„Verdacht" führt | Fix |
+|---|---|---|---|
+| R01 | 17004 aktuell aktiv | 17004 vorhanden und kein späteres 17002 | – |
+| R02 | SID gehört nicht zum OABGen-Konto | SID aus Event ≠ SID der Arbitration-Mailbox | manuell |
+| R03 | Zuständigkeit unklar | OABGen-Mailboxes ≠ 1 oder Datenbank nicht eingebunden | manuell |
+| R04 | Vererbung am Konto aus | `AreAccessRulesProtected = True` | `Enable-OabDiagInheritance` |
+| R05 | Leserecht fehlt effektiv | kein Allow-Eintrag für eine SID des Servers; Ursache in R04/R06/R07/R09 | folgt |
+| R06 | Vererbung am Container unterbrochen | Container erbt nicht; bestätigt, wenn R05 bestätigt | `Enable-OabDiagInheritance` |
+| R07 | WAAG-Eintrag am Domänenkopf fehlt | Eintrag fehlt; bestätigt, wenn R05 bestätigt | `Add-OabDiagTokenGroupsAce` |
+| R08 | Deny-Eintrag | Deny mit ReadProperty für eine SID des Servers | manuell |
+| R09 | Server nicht berechtigt | weder WAAG noch Pre-Windows 2000 (jeweils direkt, verschachtelt oder über Authenticated Users) | `Add-OabDiagWaagMember` + Neustart |
+| R10 | Token veraltet | Gruppenänderung nach letztem Boot des generierenden Servers | Neustart |
+| R11 | Remote SAM abgelehnt | `RestrictRemoteSam` auf DC ohne Exchange **und** Events 16965/16969; nur eines davon = Verdacht | GPO |
+| R12 | ACL nicht repliziert | SDDL des Kontos unterscheidet sich zwischen DCs | Replikation |
+| R13 | Secure Channel / DC-Erreichbarkeit | 5719, 40960/40961, 2070/2102/2103/2114, 5722/5805 | manuell |
+| R14 | NTLM blockiert | NTLM-Operational 4001–4004 | GPO |
+| R15 | Authz-Aufruf scheitert außerhalb von Exchange | Win32-Code ≠ 0; Code 0 zählt nur als SYSTEM auf dem generierenden Server | folgt |
+| R16 | Verteilung | `GlobalWebDistributionEnabled = False` an einem OAB | `Set-OabDiagWebDistribution` |
+| R17 | OAB-Dateien veraltet | neueste `*.lzx` älter als 24 h | `Invoke-OabDiagRegeneration` |
+| R18 | Zuweisung uneinheitlich | Datenbanken mit und ohne OAB-Zuweisung gemischt | manuell |
+
+Abhängigkeiten zweiter Ebene: R05 ist die Wirkung, R04/R06/R07/R09 sind die möglichen Ursachen. R10 gilt nur, wenn R09 ausgeschlossen ist. R17 folgt aus R01. R12 kann R04 nach einem Fix scheinbar offen halten, solange der von Exchange genutzte DC den alten Stand hat.
+
+## Authz-Repro richtig ausführen
+
+Exchange führt den Aufruf mit dem Computerkonto aus. Aussagekräftig ist der Test daher nur als SYSTEM auf dem generierenden Server:
+
+```powershell
+psexec -s -i powershell.exe
+Import-Module <Pfad>\OabDiag.psm1
+Test-OabDiagAuthz -Sid '<SID aus dem Event>'
+```
+
+Code 5 = Zugriff verweigert, also dieselbe Ablehnung wie im Event, ohne Beteiligung von Exchange. Code 0 als SYSTEM bei weiter auftretendem 17004: Dienst `MSExchangeMailboxAssistants` neu starten und neu generieren.
+
+Die Arbitration-Konten sind deaktiviert. Ein Test über `WindowsIdentity(UPN)` (S4U-Anmeldung) scheitert an solchen Konten aus einem anderen Grund und taugt hier nicht als Nachweis.
+
+## Fixes: Sicherung und Rückfrage
+
+Jede Fix-Funktion schreibt vor der Änderung `…_before.json` und danach `…_after.json` nach `<OutputPath>\Backup\<Zeitstempel>_<Aktion>\` (Inhalt: SDDL, Mitgliederliste bzw. OAB-Konfiguration, Ausführender, Zeit). Dazwischen steht die PowerShell-Rückfrage (`ConfirmImpact = High`). `-WhatIf` zeigt die Änderung ohne Ausführung. Ist der Sollzustand schon erreicht, endet die Funktion ohne Änderung.
+
+```powershell
+Enable-OabDiagInheritance -DistinguishedName '<UserDn>' -WhatIf
+Enable-OabDiagInheritance -DistinguishedName '<UserDn>'
+Restore-OabDiagAcl -BackupFile '<…>\EnableInheritance_before.json'      # Rückweg
+Invoke-OabDiagRegeneration -Identity '<OAB>' -ExchangeServer '<Server>'
+```
+
+Rückweg je Fix: ACL-Fixes über `Restore-OabDiagAcl`; WAAG-Mitglied und OAB-Verteilung anhand der `before`-Datei von Hand.
+
+Änderungen am Domänenkopf, am Container und an der WAAG vorher mit dem AD-Team abstimmen. Die GPO-Themen (Remote SAM, NTLM) setzt das Modul bewusst nicht um.
+
+## Benötigte Logs
+
+| Ort | Log | IDs | Voraussetzung |
+|---|---|---|---|
+| Exchange | Application | 17001, 17002, 17004 | – |
+| Exchange | Application (MSExchange ADAccess) | 2070, 2102, 2103, 2114 | – |
+| Exchange | System | 5719, 40960, 40961, Kerberos 4 | – |
+| Exchange, DC | Microsoft-Windows-NTLM/Operational | 4001–4004 | nur bei aktiver NTLM-Einschränkung; Audit: „Restrict NTLM: Audit …" |
+| DC | System (Directory-Services-SAM) | 16965, 16969; Audit 16966–16968 | Audit-Modus: `RestrictRemoteSamAuditOnlyMode = 1` |
+| DC | System (NETLOGON) | 5722, 5805 | – |
+| DC | Security | 4662, 5136, 4728/4732/4756 | Überwachung „Verzeichnisdienstzugriff/-änderungen" und SACL am Objekt |
+| Exchange | Security | 4625 | Schalter `-IncludeSecurityLog` |
+| Exchange | Dateilog `Logging\OABGeneratorLog` | – | Detailverlauf der Generierung |
+| Exchange | IIS-Log, `Logging\HttpProxy\Oab` | – | Download-Pfad der Clients |
+
+## Angrenzende Themen zum Testen
+
+- **Verteilung:** Outlook „E-Mail-AutoKonfiguration testen" liefert eine OAB-URL; Download mit Postfach auf 2016 und auf SE.
+- **Zuweisung:** Address Book Policy → Datenbank → Standard-OAB; neue SE-Datenbanken mit derselben Zuweisung wie die alten.
+- **Weitere Arbitration-Mailboxes:** alle vor dem Abbau der 2016-Server auf SE; dieselben AD-Bedingungen gelten für deren Konten.
+- **Anmeldeaufforderungen bei versionsübergreifendem Zugriff:** VDir-URLs und Authentifizierungsmethoden 2016 gegen SE, NTLM-Richtlinien (R14), Extended Protection einheitlich.
+- **Kerberos:** bei späterer SPN-/ASA-Einführung die ASA-Anmeldedaten auf allen Servern.
+- **Mehrere Domänen:** WAAG und Pre-Windows 2000 sind je Domäne zu prüfen; das Modul wertet die Domäne der Sitzung aus.
+- **Replikation:** nach jedem AD-Fix den von Exchange genutzten DC prüfen (`Get-ExchangeServer -Status`).
+
+## Grenzen
+
+- ACL-Auswertung berücksichtigt Einträge auf das Attribut und auf „alle Eigenschaften", keine Property Sets. R05 kann dadurch fälschlich „Bestätigt" zeigen; R15 als SYSTEM ist dann der Schiedsrichter.
+- R10 erkennt einen Ticket-Purge ohne Neustart nicht.
+- Event-IDs werden über den Providernamen gefiltert; bei abweichenden Providernamen bleibt die Zählung bei 0, die Regel dann auf „Ausgeschlossen".
