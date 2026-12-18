@@ -102,7 +102,7 @@ IMAP und POP binden kein Zertifikat per Thumbprint. Der Dienst nimmt den Namen a
 | Spalte | Inhalt |
 |---|---|
 | `X509CertificateName` | der Name, nach dem der Dienst sucht |
-| `ConnectionHosts` | Namen aus `InternalConnectionSettings` und `ExternalConnectionSettings`, auf die Clients verbinden |
+| `ConnectionHosts` | Namen aus `InternalConnectionSettings` und `ExternalConnectionSettings`, auf die Clients verbinden; jeder muss im Zertifikat stehen |
 | `CertState` | „Zertifikat mit Dienst", „Name passt, Dienst nicht zugewiesen", „kein Zertifikat für den Namen", jeweils mit Zusatz „abgelaufen" |
 | `CertSource` | Exchange selbstsigniert, interne CA oder öffentliche CA |
 

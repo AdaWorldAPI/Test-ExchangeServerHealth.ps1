@@ -386,7 +386,7 @@ function Get-ExDiagClientProtocol {
                 ExternalConnectionSettings = Join-ExDiagValue (Read-ExDiagProp $x 'ExternalConnectionSettings')
                 ConnectionHosts = (@($hosts.Keys) -join ',')
                 LoginType = [string](Read-ExDiagProp $x 'LoginType')
-                CertState = ''; CertThumbprint = ''; CertSource = ''; CertDaysLeft = $null; CertSubject = ''
+                CertState = ''; CertThumbprint = ''; CertSource = ''; CertDaysLeft = $null; CertSubject = ''; CertDomains = ''
             })
         }
     }
@@ -424,7 +424,7 @@ function Resolve-ExDiagProtocolCertificate {
         if ($null -ne $hit) { $r.CertState = 'Zertifikat mit Dienst' }
         if ($null -eq $hit -and $null -ne $nameOnly) { $hit = $nameOnly; $r.CertState = 'Name passt, Dienst nicht zugewiesen' }
         if ($null -eq $hit) { continue }
-        $r.CertThumbprint = $hit.Thumbprint; $r.CertSource = $hit.Source; $r.CertDaysLeft = $hit.DaysLeft; $r.CertSubject = $hit.Subject
+        $r.CertThumbprint = $hit.Thumbprint; $r.CertSource = $hit.Source; $r.CertDaysLeft = $hit.DaysLeft; $r.CertSubject = $hit.Subject; $r.CertDomains = $hit.Domains
         if ($hit.Expired) { $r.CertState = $r.CertState + ', abgelaufen' }
     }
     return $ProtocolRows
@@ -922,6 +922,16 @@ function Get-ExDiagFinding {
     $f.Add((New-ExDiagFinding 'F18' 'Endpunkte' 'MAPI/HTTP und Outlook Anywhere je Server gleich (Hostnamen, Authentifizierung)' $st $b 'Get-MapiVirtualDirectory | fl Server,*Url,IISAuthenticationMethods; Get-OutlookAnywhere | fl Server,*Hostname,*AuthenticationMethod*; Get-OrganizationConfig | fl MapiHttpEnabled' 'manuell: Set-MapiVirtualDirectory bzw. Set-OutlookAnywhere angleichen' 'Outlook-Verbindungsstatus (Protokoll, Authn); IIS-Log /mapi/ und /rpc/'))
 
     # --- F19 every other Exchange certificate (those with IIS/SMTP are in F06) ---
+    # Certificates that are referenced as active: current/next OAuth certificate and the organization
+    # certificate (current/next) of the federation trust. A previous certificate left behind after a
+    # rotation carries the same subject, so the subject alone does not show use.
+    $activeRef = @{}
+    foreach ($a in @($inv.Auth.AuthCert)) {
+        foreach ($t in $a.Current, $a.Next) { if ($t) { $activeRef[[string]$t] = 'OAuth' } }
+    }
+    foreach ($fc in @($inv.Auth.Federation)) {
+        if (($fc.Slot -eq 'OrgCertificate' -or $fc.Slot -eq 'OrgNextCertificate') -and $fc.Thumbprint) { $activeRef[[string]$fc.Thumbprint] = 'Federation' }
+    }
     $lines = New-Object System.Collections.Generic.List[string]
     $hard = $false
     foreach ($c in $inv.Certificates) {
@@ -930,9 +940,11 @@ function Get-ExDiagFinding {
         if (-not $c.Expired -and -not $soon) { continue }
         $state = 'noch {0} Tage' -f $c.DaysLeft
         if ($c.Expired) { $state = 'abgelaufen am {0:dd.MM.yyyy}' -f $c.NotAfter }
-        $lines.Add(('{0}: {1} {2} ({3}), {4}' -f $c.Server, $c.Kind, $c.Thumbprint, $c.Services, $state))
-        # in use: a known Exchange certificate or one with a service assigned
-        $inUse = ($c.Kind -eq 'OAuth' -or $c.Kind -eq 'Federation' -or $c.Kind -eq 'Exchange-Standard' -or ($c.Services -and $c.Services -ne 'None'))
+        # in use: referenced as active or a service assigned
+        $inUse = ($activeRef.ContainsKey($c.Thumbprint) -or ($c.Services -and $c.Services -ne 'None'))
+        $use = 'nicht in Gebrauch'
+        if ($inUse) { $use = 'in Gebrauch' }
+        $lines.Add(('{0}: {1} {2} ({3}), {4}, {5}' -f $c.Server, $c.Kind, $c.Thumbprint, $c.Services, $state, $use))
         if ($c.Expired -and $inUse) { $hard = $true }
     }
     $st = 'Ausgeschlossen'; if ($lines.Count -gt 0) { $st = 'Verdacht' }; if ($hard) { $st = 'Bestätigt' }
@@ -959,9 +971,13 @@ function Get-ExDiagFinding {
             if ($r.CertState -ne 'Zertifikat mit Dienst') { $reasons.Add('Dienst nicht zugewiesen') }
             if ($r.CertSource -eq 'Exchange selbstsigniert') { $reasons.Add('selbstsigniert') }
             if ($null -ne $r.CertDaysLeft -and $r.CertDaysLeft -lt $CertWarnDays) { $reasons.Add('läuft ab') }
-            $hosts = @{}
-            foreach ($h in $r.ConnectionHosts.Split(',')) { if ($h) { $hosts[$h] = $true } }
-            if ($hosts.Count -gt 0 -and -not $hosts.ContainsKey($name)) { $reasons.Add(('Verbindungsname(n) {0} weichen ab' -f $r.ConnectionHosts)) }
+            # every name clients connect to must be covered by the certificate the service uses
+            $uncovered = New-Object System.Collections.Generic.List[string]
+            foreach ($h in $r.ConnectionHosts.Split(',')) {
+                if (-not $h) { continue }
+                if (-not (Test-ExDiagHostCovered -HostName $h -Domain $r.CertDomains.Split(','))) { $uncovered.Add($h) }
+            }
+            if ($uncovered.Count -gt 0) { $reasons.Add(('Verbindungsname nicht im Zertifikat: {0}' -f ($uncovered -join ', '))) }
             if ($reasons.Count -gt 0) { $soft.Add($label + ' [' + ($reasons -join ', ') + ']') }
         }
         $st = 'Ausgeschlossen'; $b = ''
