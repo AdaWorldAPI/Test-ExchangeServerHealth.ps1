@@ -13,6 +13,44 @@
 
 Set-StrictMode -Version 2.0
 
+$script:Config = $null
+
+function Get-ExHealthConfig {
+    # Built-in defaults, overridden by the section 'ExHealth' and by 'Texts' of ExDiag.config.psd1 next to the module.
+    if ($null -ne $script:Config) { return $script:Config }
+    $cfg = @{
+        QueueWarn = 80; QueueHigh = 100; CopyQueueWarn = 8; ReplayQueueWarn = 100
+        DefaultInactiveComponents = @('ForwardSyncDaemon', 'ProvisioningRps')
+        OkCopyStatus = @('Mounted', 'Healthy')
+        OkIndexState = @('Healthy', 'NotApplicable', 'Disabled', 'AutoSuspended', '')
+        HcMaxDetailLength = 600
+        Texts = @{}
+    }
+    $file = Join-Path $PSScriptRoot 'ExDiag.config.psd1'
+    if (Test-Path $file) {
+        try {
+            $data = Import-PowerShellDataFile -Path $file -ErrorAction Stop
+            if ($data.ContainsKey('ExHealth') -and $data['ExHealth']) {
+                foreach ($k in @($data['ExHealth'].Keys)) { $cfg[$k] = $data['ExHealth'][$k] }
+            }
+            if ($data.ContainsKey('Texts') -and $data['Texts']) { $cfg.Texts = $data['Texts'] }
+        }
+        catch { Write-Warning ('ExDiag.config.psd1 nicht lesbar, Standardwerte gelten: ' + $_.Exception.Message) }
+    }
+    $script:Config = $cfg
+    return $cfg
+}
+
+function Set-ExHealthTextOverride {
+    # Replaces Troubleshooting / Fix / Logs of one finding row with the texts configured for its Id.
+    param($Row, $Texts)
+    if ($null -eq $Texts -or -not $Texts.ContainsKey($Row.Id)) { return }
+    $t = $Texts[$Row.Id]
+    foreach ($k in 'Troubleshooting', 'Fix', 'Logs') {
+        if ($t.ContainsKey($k)) { $Row.$k = [string]$t[$k] }
+    }
+}
+
 #region ---------- helpers ----------
 
 function Read-ExHealthProp {
@@ -213,7 +251,10 @@ function Get-ExHealthFinding {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][hashtable]$Runtime,
-        [int]$QueueWarn = 80, [int]$QueueHigh = 100, [int]$CopyQueueWarn = 8, [int]$ReplayQueueWarn = 100
+        [int]$QueueWarn = (Get-ExHealthConfig).QueueWarn,
+        [int]$QueueHigh = (Get-ExHealthConfig).QueueHigh,
+        [int]$CopyQueueWarn = (Get-ExHealthConfig).CopyQueueWarn,
+        [int]$ReplayQueueWarn = (Get-ExHealthConfig).ReplayQueueWarn
     )
     $rt = $Runtime
     $f  = New-Object System.Collections.Generic.List[object]
@@ -224,12 +265,15 @@ function Get-ExHealthFinding {
     $st = 'Ausgeschlossen'; if (@($rt.Services).Count -eq 0) { $st = 'Ungeprüft' }; if ($bad.Count -gt 0) { $st = 'Bestätigt' }
     $f.Add((New-ExHealthFinding 'H01' 'Dienste' 'Erforderliche Dienste laufen' $st ($bad -join ' ## ') 'Test-ServiceHealth -Server <Server>' 'manuell: Dienst starten, Ursache im Eventlog' 'System: Service Control Manager 7031/7034; Application: MSExchange*'))
 
-    # H02 components (ForwardSyncDaemon and ProvisioningRps are inactive by default on-premises)
+    # H02 components (the components listed in DefaultInactiveComponents are inactive by default on-premises)
+    $cfg = Get-ExHealthConfig
+    $ignore = @{}
+    foreach ($c in @($cfg.DefaultInactiveComponents)) { $ignore[[string]$c] = $true }
     $bad = New-Object System.Collections.Generic.List[string]
     $offline = $false
     foreach ($r in $rt.Components) {
         if ($r.State -eq 'Active') { continue }
-        if ($r.Component -eq 'ForwardSyncDaemon' -or $r.Component -eq 'ProvisioningRps') { continue }
+        if ($ignore.ContainsKey($r.Component)) { continue }
         $bad.Add(('{0}/{1}={2}' -f $r.Server, $r.Component, $r.State))
         if ($r.Component -eq 'ServerWideOffline') { $offline = $true }
     }
@@ -258,8 +302,8 @@ function Get-ExHealthFinding {
     # H05 database copies
     $bad  = New-Object System.Collections.Generic.List[string]
     $fail = $false
-    $okStatus = @{ 'Mounted' = $true; 'Healthy' = $true }
-    $okIndex  = @{ 'Healthy' = $true; 'NotApplicable' = $true; 'Disabled' = $true; 'AutoSuspended' = $true; '' = $true }
+    $okStatus = @{}; foreach ($v in @($cfg.OkCopyStatus)) { $okStatus[[string]$v] = $true }
+    $okIndex  = @{}; foreach ($v in @($cfg.OkIndexState)) { $okIndex[[string]$v] = $true }
     foreach ($r in $rt.Copies) {
         $reasons = New-Object System.Collections.Generic.List[string]
         if (-not $okStatus.ContainsKey($r.Status)) { $reasons.Add('Status=' + $r.Status); $fail = $true }
@@ -302,6 +346,7 @@ function Get-ExHealthFinding {
 
     $order  = @{ 'Bestätigt' = 0; 'Verdacht' = 1; 'Ungeprüft' = 2; 'Info' = 3; 'Ausgeschlossen' = 4 }
     $sorted = New-Object System.Collections.Generic.List[object]
+    foreach ($x in $f) { Set-ExHealthTextOverride -Row $x -Texts $cfg.Texts }
     foreach ($level in 0..4) { foreach ($x in $f) { if ($order[$x.Status] -eq $level) { $sorted.Add($x) } } }
     return $sorted.ToArray()
 }
@@ -321,7 +366,7 @@ function Import-ExHealthChecker {
         Returns .Rows (Server, Name, Severity, Detail) and .Findings (shape of the ExDiag finding table).
     #>
     [CmdletBinding()]
-    param([Parameter(Mandatory)][string]$Path, [int]$MaxDetailLength = 600)
+    param([Parameter(Mandatory)][string]$Path, [int]$MaxDetailLength = (Get-ExHealthConfig).HcMaxDetailLength)
     $rows     = New-Object System.Collections.Generic.List[object]
     $findings = New-Object System.Collections.Generic.List[object]
     $errors   = New-Object System.Collections.Generic.List[string]

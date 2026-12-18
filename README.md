@@ -14,6 +14,7 @@ Fork von `Test-ExchangeServerHealth.ps1` (Paul Cunningham, upstream nicht mehr g
 | [ExDiag/ExDiag.psm1](ExDiag/ExDiag.psm1) | Sitzung, Inventar (Endpunkte, Authentifizierungsmethoden, Zertifikate, OAuth, Federation, OAB je Datenbank), Befunde F00–F17, HealthChecker-Aufruf, HTML-Bericht | [ExDiag](ExDiag/README.md#exdiag--inventar-und-konsistenz) |
 | [ExDiag/ExHealth.psm1](ExDiag/ExHealth.psm1) | Laufzeitprüfungen H01–H07, Import der HealthChecker-Ergebnisse | [Laufzeitzustand](ExDiag/README.md#laufzeitzustand-exhealthpsm1), [HealthChecker](ExDiag/README.md#healthchecker) |
 | [ExDiag/OabDiag.psm1](ExDiag/OabDiag.psm1) | Eingrenzung von OAB-Event 17004 (R01–R18), Fixes mit Sicherung und Rückfrage | [OabDiag](ExDiag/README.md#oabdiag--eingrenzung-von-oab-fehlern-event-17004) |
+| [ExDiag/ExDiag.config.psd1](ExDiag/ExDiag.config.psd1) | Daten der Module: Schwellen, Event-Definitionen, Endpunktliste, Ausnahmen, Textersetzungen | [Konfiguration](ExDiag/README.md#konfiguration-exdiagconfigpsd1) |
 | [ExDiag/README.md](ExDiag/README.md) | vollständige Doku der Module | – |
 | [LICENSE](LICENSE) | MIT-Lizenz des Originals | – |
 
@@ -37,7 +38,8 @@ Install-ExDiag -Path C:\Scripts\ExDiag -Force
 |---|---|
 | `-Path` | Zielordner |
 | `-Ref` | Branch, Tag oder Commit, Standard `master` |
-| `-Force` | überschreibt Dateien in einem nicht leeren Zielordner |
+| `-Force` | überschreibt Dateien in einem nicht leeren Zielordner; der Ordner wird vorher nach `<Path>.backup-<Zeitstempel>` kopiert |
+| `-WhatIf` | zeigt, was geladen, gesichert und überschrieben würde, ohne etwas zu tun |
 | `-NoImport` | nur herunterladen und entsperren, zum Beispiel für Server ohne Internetzugang: auf einer Arbeitsstation ausführen und den Ordner kopieren |
 
 Danach in der Exchange Management Shell:
