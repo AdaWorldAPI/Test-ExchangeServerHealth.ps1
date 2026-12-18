@@ -6,7 +6,9 @@ function Install-ExDiag {
         1. Downloads the repository as ZIP (branch, tag or commit given by -Ref).
         2. Copies it to -Path.
         3. Removes the Windows download mark from all files (Unblock-File).
-        4. Imports ExDiag.psm1, ExHealth.psm1 and OabDiag.psm1 into the session (skip with -NoImport).
+        4. Imports ExDiag.psm1, ExHealth.psm1 and OabDiag.psm1 into the session (skip with -NoImport)
+           and prints the basic command list (Get-ExDiagHelp).
+        5. Opens the target folder in Explorer (skip with -NoOpen).
 
         The file only defines the function Install-ExDiag and calls it once. Run through Invoke-Expression
         nothing but that function is left in the session, and no session setting is changed.
@@ -37,7 +39,9 @@ function Install-ExDiag {
         # overwrite files in an existing target folder; the folder is copied to <Path>.backup-<timestamp> first
         [switch]$Force,
         # download and unblock only
-        [switch]$NoImport
+        [switch]$NoImport,
+        # do not open the target folder in Explorer
+        [switch]$NoOpen
     )
 
 
@@ -96,7 +100,18 @@ function Install-ExDiag {
             $loaded.Add($m)
         }
         Write-Host ('Geladen: {0}' -f ($loaded -join ', '))
-        Write-Host 'Start: Invoke-ExDiagnostics -OutputPath C:\Temp\ExDiag -IncludeRuntimeHealth -IncludeOabDeepDive'
+        if (Get-Command Get-ExDiagHelp -ErrorAction SilentlyContinue) {
+            Get-ExDiagHelp | Format-Table -AutoSize -Wrap | Out-Host
+            Write-Host 'Diese Liste erneut: Get-ExDiagHelp | Format-Table -AutoSize -Wrap'
+        }
+        else {
+            Write-Host 'Start: Invoke-ExDiagnostics -OutputPath C:\Temp\ExDiag -IncludeRuntimeHealth -IncludeOabDeepDive'
+        }
+    }
+
+    # open the folder only in an interactive session; a missing Explorer (Server Core, remote session) is no error
+    if (-not $NoOpen -and [Environment]::UserInteractive) {
+        try { Invoke-Item -Path $Path -ErrorAction Stop } catch { Write-Host ('Ordner nicht geoeffnet: {0}' -f $_.Exception.Message) }
     }
 
     [pscustomobject]@{
