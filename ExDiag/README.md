@@ -135,7 +135,7 @@ Der Auslieferungszustand (Servername mit Exchange-Standardzertifikat) erscheint 
 | Befund | Bewertung |
 |---|---|
 | F21 | „Bestätigt": https-Binding fehlt, kein Zertifikat gebunden, Zertifikat nicht im Speicher, abgelaufen oder ohne privaten Schlüssel. „Verdacht": Ablauf innerhalb von `-CertWarnDays`. „Ungeprüft": Binding nutzt den Central Certificate Store. |
-| F22 | Je Endpunkt-Hostname gilt das Binding mit diesem Hostheader, sonst das Binding ohne Hostheader. „Bestätigt": Hostname oder Hostheader steht nicht im gebundenen Zertifikat, oder es gibt kein Binding für den Hostnamen. „Verdacht": das gebundene Zertifikat ist laut `Get-ExchangeCertificate` nicht für IIS aktiviert. Die Bindings mit Zertifikat, Art, Quelle und Restlaufzeit stehen immer im Befund. |
+| F22 | Geprüft werden die https-URLs der Endpunkte (http-URLs brauchen kein Zertifikat). Je Hostname zählen nur Bindings auf dem Port der URL: das Binding mit diesem Hostheader, sonst das Binding ohne Hostheader. „Bestätigt": Hostname oder Hostheader steht nicht im gebundenen Zertifikat, oder es gibt kein Binding für den Hostnamen. „Verdacht": das gebundene Zertifikat ist laut `Get-ExchangeCertificate` nicht für IIS aktiviert. Die Bindings mit Zertifikat, Art, Quelle und Restlaufzeit stehen immer im Befund. |
 | F23 | „Info": zusätzliche Site, zusätzlicher Port, Hostheader, SNI, Central Certificate Store, feste IP. „Verdacht": Zertifikat eines zusätzlichen Bindings fehlt oder ist abgelaufen, Binding-Aufbau oder Front-End-Zertifikat unterscheiden sich zwischen den Servern. |
 
 Die erwarteten Sites und Ports stehen in `ExDiag.config.psd1` unter `IisSites`. Eine eigene Site für OWA/ECP erscheint in F23 und wird in F22 geprüft, wenn sie dort mit `Role = 'FrontEnd'` eingetragen ist.

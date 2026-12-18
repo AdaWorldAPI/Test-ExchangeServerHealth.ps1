@@ -1218,6 +1218,28 @@ function Get-ExDiagFinding {
             if ([string]$d.Role -eq 'FrontEnd') { $feSites[[string]$d.Site] = $true }
         }
 
+        # https endpoints per server as host|port. http URLs need no certificate; a bare host name
+        # (Outlook Anywhere) means port 443.
+        $httpsByServer = @{}
+        foreach ($r in $inv.Endpoints) {
+            if ($r.Protocol -eq 'SCP') { continue }
+            foreach ($u in $r.InternalUrl, $r.ExternalUrl) {
+                $text = [string]$u
+                if (-not $text) { continue }
+                $hostName = Get-ExDiagHost $text
+                $port = 443
+                if ($text -match '://') {
+                    $uri = $null
+                    try { $uri = [uri]$text } catch { $uri = $null }
+                    if ($null -eq $uri -or $uri.Scheme -ne 'https') { continue }
+                    $port = [int]$uri.Port
+                }
+                if (-not $hostName) { continue }
+                if (-not $httpsByServer.ContainsKey($r.Server)) { $httpsByServer[$r.Server] = @{} }
+                $httpsByServer[$r.Server][('{0}|{1}' -f $hostName, $port)] = $true
+            }
+        }
+
         $b21 = New-Object System.Collections.Generic.List[string]; $s21 = New-Object System.Collections.Generic.List[string]; $u21 = New-Object System.Collections.Generic.List[string]
         $b22 = New-Object System.Collections.Generic.List[string]; $s22 = New-Object System.Collections.Generic.List[string]; $u22 = New-Object System.Collections.Generic.List[string]
         $i22 = New-Object System.Collections.Generic.List[string]
@@ -1265,13 +1287,16 @@ function Get-ExDiagFinding {
                     $s22.Add(('{0} [{1}]: gebundenes Zertifikat {2} ist laut Get-ExchangeCertificate nicht für IIS aktiviert' -f $s.Server, $r.Binding, $r.Thumbprint))
                 }
             }
-            if ($fe.Count -gt 0 -and $hostsByServer.ContainsKey($s.Server)) {
-                foreach ($h in $hostsByServer[$s.Server].Keys) {
-                    # IIS picks the binding with this host header, otherwise the binding without host header
+            if ($fe.Count -gt 0 -and $httpsByServer.ContainsKey($s.Server)) {
+                foreach ($hp in $httpsByServer[$s.Server].Keys) {
+                    $h = $hp.Split('|')[0]; $port = [int]$hp.Split('|')[1]
+                    $hl = '{0}: {1}:{2}' -f $s.Server, $h, $port
+                    # Only bindings on the port of the URL count. IIS picks the binding with this host header,
+                    # otherwise the binding without host header.
                     $cand = New-Object System.Collections.Generic.List[object]
-                    foreach ($r in $fe) { if ($r.HostHeader -eq $h) { $cand.Add($r) } }
-                    if ($cand.Count -eq 0) { foreach ($r in $fe) { if (-not $r.HostHeader) { $cand.Add($r) } } }
-                    if ($cand.Count -eq 0) { $b22.Add(('{0}: {1} - kein Binding für diesen Hostnamen' -f $s.Server, $h)); continue }
+                    foreach ($r in $fe) { if ($r.Port -eq $port -and $r.HostHeader -eq $h) { $cand.Add($r) } }
+                    if ($cand.Count -eq 0) { foreach ($r in $fe) { if ($r.Port -eq $port -and -not $r.HostHeader) { $cand.Add($r) } } }
+                    if ($cand.Count -eq 0) { $b22.Add($hl + ' - kein https-Binding für diesen Hostnamen und Port'); continue }
                     $covered = $false; $ccs = $false
                     foreach ($r in $cand) {
                         if ($r.Ccs) { $ccs = $true; continue }
@@ -1280,8 +1305,8 @@ function Get-ExDiagFinding {
                         if (Test-ExDiagHostCovered -HostName $h -Domain $domains) { $covered = $true }
                     }
                     if ($covered) { continue }
-                    if ($ccs) { $u22.Add(('{0}: {1} - Binding nutzt den Central Certificate Store, Abdeckung nicht geprüft' -f $s.Server, $h)); continue }
-                    $b22.Add(('{0}: {1} vom gebundenen Zertifikat nicht abgedeckt' -f $s.Server, $h))
+                    if ($ccs) { $u22.Add($hl + ' - Binding nutzt den Central Certificate Store, Abdeckung nicht geprüft'); continue }
+                    $b22.Add($hl + ' vom gebundenen Zertifikat nicht abgedeckt')
                 }
             }
 
