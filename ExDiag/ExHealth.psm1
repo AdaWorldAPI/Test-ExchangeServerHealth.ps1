@@ -3,7 +3,7 @@
     ExHealth.psm1 - runtime health of Exchange 2016 / 2019 / SE servers and import of HealthChecker results.
 
     Collectors : Get-ExHealthService, Get-ExHealthComponent, Get-ExHealthSet, Get-ExHealthQueue,
-                 Get-ExHealthDatabaseCopy, Get-ExHealthReplication, Get-ExHealthMapi, Get-ExHealthRuntime
+                 Get-ExHealthDatabaseCopy, Get-ExHealthReplication, Get-ExHealthDagNetwork, Get-ExHealthMapi, Get-ExHealthRuntime
     Analysis   : Get-ExHealthFinding            (pure function on the runtime data)
     Import     : Import-ExHealthChecker         (reads HealthChecker-*.xml, returns flagged rows as findings)
 
@@ -24,6 +24,7 @@ function Get-ExHealthConfig {
         OkCopyStatus = @('Mounted', 'Healthy')
         OkIndexState = @('Healthy', 'NotApplicable', 'Disabled', 'AutoSuspended', '')
         HcMaxDetailLength = 600
+        DagNetworkIgnorePattern = 'iscsi|backup|storage'
         Texts = @{}
     }
     $file = Join-Path $PSScriptRoot 'ExDiag.config.psd1'
@@ -196,6 +197,88 @@ function Get-ExHealthReplication {
     }
 }
 
+function ConvertTo-ExHealthNetworkItem {
+    # Subnet or interface of a DAG network -> text and state. Works for live objects, deserialized objects
+    # and the string form ({10.0.0.0/24,Up} / {SERVER,Up,10.0.0.5}).
+    param($Item, [string[]]$Property)
+    $vals = New-Object System.Collections.Generic.List[string]
+    foreach ($p in $Property) {
+        $v = Read-ExHealthProp $Item $p
+        if ($null -ne $v -and [string]$v) { $vals.Add([string]$v) }
+    }
+    $state = [string](Read-ExHealthProp $Item 'State')
+    $text  = $vals -join ','
+    if ($vals.Count -eq 0) {
+        $text = ([string]$Item).Trim('{', '}', ' ')
+        if ($text -match '(?i)(^|,)\s*(Up|Down|Misconfigured|Unknown|Unreachable|Failed|Unavailable)\s*(,|$)') { $state = $Matches[2] }
+    }
+    return [pscustomobject]@{ Text = $text; State = $state }
+}
+
+function Get-ExHealthDagNetwork {
+    <#
+    .SYNOPSIS
+        DAG networks of every DAG that has one of the given servers as member: roles (MAPI / replication / ignored),
+        subnets and interfaces with their state.
+    #>
+    [CmdletBinding()] param([Parameter(Mandatory)][string[]]$Server)
+    $rows   = New-Object System.Collections.Generic.List[object]
+    $errors = New-Object System.Collections.Generic.List[string]
+    $wanted = @{}
+    foreach ($s in $Server) { $wanted[$s.ToLower()] = $true }
+    $dags = @()
+    try { $dags = @(Get-DatabaseAvailabilityGroup -ErrorAction Stop) }
+    catch { $errors.Add('Get-DatabaseAvailabilityGroup: ' + $_.Exception.Message) }
+    foreach ($dag in $dags) {
+        $dagName = [string](Read-ExHealthProp $dag 'Name')
+        $members = New-Object System.Collections.Generic.List[string]
+        $match = $false
+        foreach ($m in @(Read-ExHealthProp $dag 'Servers')) {
+            if ($null -eq $m) { continue }
+            $n = [string](Read-ExHealthProp $m 'Name')
+            if (-not $n) { $n = [string]$m }
+            $n = ($n -split '/')[-1]
+            $members.Add($n)
+            if ($wanted.ContainsKey($n.ToLower())) { $match = $true }
+        }
+        if (-not $match) { continue }
+        $manual = [bool](Read-ExHealthProp $dag 'ManualDagNetworkConfiguration')
+        $nets = @()
+        try { $nets = @(Get-DatabaseAvailabilityGroupNetwork -Identity $dagName -ErrorAction Stop) }
+        catch { $errors.Add(('Get-DatabaseAvailabilityGroupNetwork {0}: {1}' -f $dagName, $_.Exception.Message)); continue }
+        if ($nets.Count -eq 0) { $errors.Add(('Get-DatabaseAvailabilityGroupNetwork {0}: keine Netzwerke geliefert' -f $dagName)); continue }
+        foreach ($net in $nets) {
+            $subText = New-Object System.Collections.Generic.List[string]; $subBad = New-Object System.Collections.Generic.List[string]
+            $ifText  = New-Object System.Collections.Generic.List[string]; $ifBad  = New-Object System.Collections.Generic.List[string]
+            $unread = 0; $ifCount = 0
+            foreach ($x in @(Read-ExHealthProp $net 'Subnets')) {
+                if ($null -eq $x) { continue }
+                $i = ConvertTo-ExHealthNetworkItem -Item $x -Property 'SubnetId', 'State'
+                $subText.Add($i.Text)
+                if (-not $i.State) { $unread++ } elseif ($i.State -ne 'Up') { $subBad.Add($i.Text) }
+            }
+            foreach ($x in @(Read-ExHealthProp $net 'Interfaces')) {
+                if ($null -eq $x) { continue }
+                $i = ConvertTo-ExHealthNetworkItem -Item $x -Property 'NodeName', 'State', 'IPAddress'
+                $ifText.Add($i.Text); $ifCount++
+                if (-not $i.State) { $unread++ } elseif ($i.State -ne 'Up') { $ifBad.Add($i.Text) }
+            }
+            $rows.Add([pscustomobject]@{
+                Dag = $dagName; Network = [string](Read-ExHealthProp $net 'Name'); Members = $members.Count
+                ManualDagNetworkConfiguration = $manual
+                MapiAccessEnabled = [bool](Read-ExHealthProp $net 'MapiAccessEnabled')
+                ReplicationEnabled = [bool](Read-ExHealthProp $net 'ReplicationEnabled')
+                IgnoreNetwork = [bool](Read-ExHealthProp $net 'IgnoreNetwork')
+                Subnets = ($subText -join ' | '); SubnetsNotUp = ($subBad -join ' | ')
+                Interfaces = ($ifText -join ' | '); InterfacesNotUp = ($ifBad -join ' | ')
+                InterfaceCount = $ifCount; StateUnread = $unread
+                Description = [string](Read-ExHealthProp $net 'Description')
+            })
+        }
+    }
+    return [pscustomobject]@{ Rows = $rows.ToArray(); Errors = $errors }
+}
+
 function Get-ExHealthMapi {
     <# .SYNOPSIS  Test-MAPIConnectivity per server (logs on to the system mailbox of each mounted database). #>
     [CmdletBinding()] param([Parameter(Mandatory)][string[]]$Server)
@@ -223,6 +306,7 @@ function Get-ExHealthRuntime {
         @{ K = 'Queues';      F = { param($s) Get-ExHealthQueue -Server $s } }
         @{ K = 'Copies';      F = { param($s) Get-ExHealthDatabaseCopy -Server $s } }
         @{ K = 'Replication'; F = { param($s) Get-ExHealthReplication -Server $s } }
+        @{ K = 'DagNetworks'; F = { param($s) Get-ExHealthDagNetwork -Server $s } }
     )
     if (-not $SkipMapi) { $steps += @{ K = 'Mapi'; F = { param($s) Get-ExHealthMapi -Server $s } } }
     foreach ($st in $steps) {
@@ -331,17 +415,70 @@ function Get-ExHealthFinding {
     if ($bad.Count -gt 0) { $st = 'Bestätigt' }
     $f.Add((New-ExHealthFinding 'H07' 'Datenbanken' 'MAPI-Anmeldung an allen eingebundenen Datenbanken' $st $b 'Test-MAPIConnectivity -Server <Server>' 'manuell: Datenbank/Store prüfen' 'Application: MSExchangeIS'))
 
+    # H08 DAG networks: state of subnets and interfaces, roles of the networks
+    $dagRows = @()
+    if ($rt.ContainsKey('DagNetworks')) { $dagRows = @($rt.DagNetworks) }
+    $bad = New-Object System.Collections.Generic.List[string]
+    $soft = New-Object System.Collections.Generic.List[string]
+    $unsure = New-Object System.Collections.Generic.List[string]
+    $info = New-Object System.Collections.Generic.List[string]
+    $byDag = @{}
+    foreach ($r in $dagRows) {
+        if (-not $byDag.ContainsKey($r.Dag)) { $byDag[$r.Dag] = New-Object System.Collections.Generic.List[object] }
+        $byDag[$r.Dag].Add($r)
+    }
+    $ignorePattern = [string]$cfg.DagNetworkIgnorePattern
+    foreach ($dagName in $byDag.Keys) {
+        $mapi = 0; $repl = 0; $active = 0; $manual = $false; $members = 0
+        $roles = New-Object System.Collections.Generic.List[string]
+        foreach ($r in $byDag[$dagName]) {
+            $manual = $r.ManualDagNetworkConfiguration; $members = $r.Members
+            $label = '{0}/{1}' -f $dagName, $r.Network
+            if ($r.InterfacesNotUp) { $bad.Add(('{0}: Schnittstelle nicht Up: {1}' -f $label, $r.InterfacesNotUp)) }
+            if ($r.SubnetsNotUp)    { $bad.Add(('{0}: Subnetz nicht Up: {1}' -f $label, $r.SubnetsNotUp)) }
+            if ($r.StateUnread -gt 0) { $unsure.Add(('{0}: Zustand von {1} Subnetzen/Schnittstellen nicht lesbar' -f $label, $r.StateUnread)) }
+            $role = New-Object System.Collections.Generic.List[string]
+            if ($r.IgnoreNetwork) { $role.Add('ignoriert') }
+            else {
+                $active++
+                if ($r.MapiAccessEnabled)  { $mapi++; $role.Add('MAPI') }
+                if ($r.ReplicationEnabled) { $repl++; $role.Add('Replikation') }
+                if (-not $r.MapiAccessEnabled -and -not $r.ReplicationEnabled) { $role.Add('ohne Rolle') }
+                if ($ignorePattern -and ($r.Network + ' ' + $r.Description) -match $ignorePattern) {
+                    $soft.Add(('{0}: Name deutet auf iSCSI/Backup, IgnoreNetwork ist nicht gesetzt' -f $label))
+                }
+                if ($r.MapiAccessEnabled -and $r.StateUnread -eq 0 -and $r.InterfaceCount -lt $r.Members) {
+                    $soft.Add(('{0}: {1} Schnittstellen bei {2} DAG-Mitgliedern' -f $label, $r.InterfaceCount, $r.Members))
+                }
+            }
+            $roles.Add(('{0} ({1})' -f $r.Network, ($role -join '+')))
+        }
+        if ($mapi -eq 0) { $soft.Add(('{0}: kein Netz mit MapiAccessEnabled' -f $dagName)) }
+        if ($mapi -gt 1) { $soft.Add(('{0}: {1} Netze mit MapiAccessEnabled (Subnetze falsch zugeordnet oder Gateway/DNS-Registrierung auf der Replikationskarte)' -f $dagName, $mapi)) }
+        if ($repl -eq 0) { $soft.Add(('{0}: kein Netz mit ReplicationEnabled' -f $dagName)) }
+        $text = '{0}: {1}; {2} Mitglieder' -f $dagName, ($roles -join ', '), $members
+        if ($active -eq 1 -and $mapi -eq 1 -and $repl -eq 1) { $text = $text + '; ein kombiniertes Netz für MAPI und Replikation' }
+        if ($manual) { $text = $text + '; ManualDagNetworkConfiguration=True (Zuordnung von Hand gepflegt)' }
+        $info.Add($text)
+    }
+    $st = 'Ausgeschlossen'
+    if ($byDag.Count -eq 0) { $st = 'Info'; $info.Add('keine DAG-Netzwerke gelesen (keine DAG mit den geprüften Servern)') }
+    if ($unsure.Count -gt 0) { $st = 'Ungeprüft' }; if ($soft.Count -gt 0) { $st = 'Verdacht' }; if ($bad.Count -gt 0) { $st = 'Bestätigt' }
+    $f.Add((New-ExHealthFinding 'H08' 'DAG' 'DAG-Netzwerke: Subnetze und Schnittstellen Up, Rollen MAPI/Replikation plausibel' $st ((@($bad) + @($soft) + @($unsure) + @($info)) -join ' ## ') 'Get-DatabaseAvailabilityGroupNetwork | fl Identity,Subnets,Interfaces,MapiAccessEnabled,ReplicationEnabled,IgnoreNetwork; Get-DatabaseAvailabilityGroup | fl Name,ManualDagNetworkConfiguration; Get-ClusterNetwork | ft Name,Role,State,Address' 'manuell: Subnetz/Netzkarte korrigieren (Gateway und DNS-Registrierung nur im MAPI-Netz); Set-DatabaseAvailabilityGroupNetwork -ReplicationEnabled/-IgnoreNetwork (setzt ManualDagNetworkConfiguration voraus)' 'Microsoft-Windows-FailoverClustering/Operational 1127/1129/1130; Microsoft-Exchange-HighAvailability/Network; Application: MSExchangeRepl'))
+
     # A check whose collector failed for at least one server is not ruled out: without an observed
     # problem it stays unchecked.
     $failed = @{}
     if ($rt.ContainsKey('Failed') -and $rt.Failed) { $failed = $rt.Failed }
-    $source = @{ H01 = 'Services'; H02 = 'Components'; H03 = 'HealthSets'; H04 = 'Queues'; H05 = 'Copies'; H06 = 'Replication'; H07 = 'Mapi' }
+    $source = @{ H01 = 'Services'; H02 = 'Components'; H03 = 'HealthSets'; H04 = 'Queues'; H05 = 'Copies'; H06 = 'Replication'; H07 = 'Mapi'; H08 = 'DagNetworks' }
     foreach ($x in $f) {
-        if ($x.Status -ne 'Ausgeschlossen') { continue }
+        # H08 without DAG rows is Info; with a failed query that is no statement either
+        if ($x.Status -ne 'Ausgeschlossen' -and -not ($x.Id -eq 'H08' -and $x.Status -eq 'Info')) { continue }
         $n = $failed[$source[$x.Id]]
         if ($null -eq $n -or $n -le 0) { continue }
         $x.Status = 'Ungeprüft'
         $x.Befund = 'Abfrage für {0} Server gescheitert, übrige ohne Befund' -f $n
+        if ($x.Id -eq 'H08') { $x.Befund = '{0} DAG-Abfragen gescheitert, übrige ohne Befund' -f $n }
     }
 
     $order  = @{ 'Bestätigt' = 0; 'Verdacht' = 1; 'Ungeprüft' = 2; 'Info' = 3; 'Ausgeschlossen' = 4 }
@@ -405,4 +542,4 @@ function Import-ExHealthChecker {
 #endregion
 
 Export-ModuleMember -Function Get-ExHealthService, Get-ExHealthComponent, Get-ExHealthSet, Get-ExHealthQueue, Get-ExHealthDatabaseCopy,
-    Get-ExHealthReplication, Get-ExHealthMapi, Get-ExHealthRuntime, Get-ExHealthFinding, Import-ExHealthChecker
+    Get-ExHealthReplication, Get-ExHealthDagNetwork, Get-ExHealthMapi, Get-ExHealthRuntime, Get-ExHealthFinding, Import-ExHealthChecker

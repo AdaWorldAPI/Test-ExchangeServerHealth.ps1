@@ -3,8 +3,8 @@
     ExDiag.psm1 - Exchange on-premises coexistence inventory and consistency check (2016 / 2019 / SE).
 
     Session    : Initialize-ExDiagSession            (existing EMS, remote PowerShell or snap-in)
-    Collectors : Get-ExDiagServer, Get-ExDiagEndpoint, Get-ExDiagCertificate, Get-ExDiagClientProtocol, Get-ExDiagAuthConfig,
-                 Get-ExDiagOabConfig, Get-ExDiagServerSecurity, Get-ExDiagSpn, Get-ExDiagInventory
+    Collectors : Get-ExDiagServer, Get-ExDiagEndpoint, Get-ExDiagCertificate, Get-ExDiagIisBinding, Get-ExDiagClientProtocol,
+                 Get-ExDiagAuthConfig, Get-ExDiagOabConfig, Get-ExDiagServerSecurity, Get-ExDiagSpn, Get-ExDiagInventory
     Analysis   : Get-ExDiagFinding                   (pure function on the inventory)
     External   : Invoke-ExDiagHealthChecker          (runs the signed CSS-Exchange HealthChecker.ps1)
                  Runtime health and import of the HealthChecker results live in ExHealth.psm1 (same folder).
@@ -28,6 +28,10 @@ function Get-ExDiagConfig {
         CertWarnDays = 60
         Endpoints = $null
         OAuthProtocols = @('MAPI', 'EWS', 'OAB', 'Autodiscover')
+        IisSites = @(
+            @{ Site = 'Default Web Site';  Port = 443; Role = 'FrontEnd' }
+            @{ Site = 'Exchange Back End'; Port = 444; Role = 'BackEnd' }
+        )
         HealthCheckerUri = 'https://github.com/microsoft/CSS-Exchange/releases/latest/download/HealthChecker.ps1'
         HealthCheckerSigner = 'O=Microsoft Corporation'
         Texts = @{}
@@ -356,6 +360,138 @@ function Get-ExDiagCertificate {
     return [pscustomobject]@{ Rows = $rows.ToArray(); Errors = $errors }
 }
 
+function Get-ExDiagIisBinding {
+    <#
+    .SYNOPSIS
+        IIS sites and bindings of every Exchange server with the certificate each https binding uses (one remoting call).
+    .DESCRIPTION
+        Get-ExchangeCertificate shows which certificates are enabled for IIS, not which one a binding uses.
+        This reads the bindings through the WebAdministration module on each server and looks the certificate up
+        in the store the binding names. -CertificateRows (from Get-ExDiagCertificate) adds kind, source and the
+        IIS service assignment of the bound certificate. Read-only.
+        Returns .Rows, .Reached (servers whose IIS was read) and .Errors.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$Servers, $CertificateRows = @())
+    $errors = New-Object System.Collections.Generic.List[string]
+    $nameBy = @{}
+    $fqdns  = New-Object System.Collections.Generic.List[string]
+    foreach ($s in $Servers) {
+        if (-not $s.Fqdn) { continue }
+        $nameBy[([string]$s.Fqdn).ToLower()] = [string]$s.Server
+        $fqdns.Add([string]$s.Fqdn)
+    }
+    $raw = @()
+    $remoteErr = @()
+    if ($fqdns.Count -gt 0) {
+        try {
+            $raw = @(Invoke-Command -ComputerName $fqdns.ToArray() -ErrorAction SilentlyContinue -ErrorVariable remoteErr -ScriptBlock {
+                $failure = ''
+                $out = New-Object System.Collections.Generic.List[object]
+                try {
+                    Import-Module WebAdministration -ErrorAction Stop
+                    foreach ($site in @(Get-Website)) {
+                        foreach ($b in @($site.bindings.Collection)) {
+                            $proto = [string]$b.protocol
+                            if ($proto -ne 'http' -and $proto -ne 'https') { continue }
+                            # bindingInformation = IP:Port:Hostheader; an IPv6 address contains colons itself
+                            $info  = [string]$b.bindingInformation
+                            $parts = $info.Split(':')
+                            $n = $parts.Count
+                            $ip = ''; $port = 0; $hostHeader = ''
+                            if ($n -ge 3) {
+                                $hostHeader = $parts[$n - 1]
+                                $port = [int]$parts[$n - 2]
+                                $ip = ($parts[0..($n - 3)] -join ':')
+                            }
+                            $flags = 0
+                            try { $flags = [int]$b.sslFlags } catch { $flags = 0 }
+                            $thumb = ''; $store = ''
+                            if ($proto -eq 'https') {
+                                $thumb = ([string]$b.certificateHash).ToUpper()
+                                $store = [string]$b.certificateStoreName
+                            }
+                            $cert = $null
+                            if ($thumb) {
+                                $lookup = $store
+                                if (-not $lookup) { $lookup = 'My' }
+                                $cert = Get-Item -Path ('Cert:\LocalMachine\{0}\{1}' -f $lookup, $thumb) -ErrorAction SilentlyContinue
+                            }
+                            $names = New-Object System.Collections.Generic.List[string]
+                            $subject = ''; $issuer = ''; $notAfter = $null; $hasKey = $false
+                            if ($cert) {
+                                $subject = [string]$cert.Subject; $issuer = [string]$cert.Issuer
+                                $notAfter = $cert.NotAfter; $hasKey = [bool]$cert.HasPrivateKey
+                                foreach ($d in @($cert.DnsNameList)) { if ($d -and $d.Unicode) { $names.Add([string]$d.Unicode) } }
+                                if ($names.Count -eq 0 -and $subject -match 'CN=([^,]+)') { $names.Add($Matches[1].Trim()) }
+                            }
+                            $out.Add([pscustomobject]@{
+                                RowType = 'Binding'; Site = [string]$site.Name; SiteState = [string]$site.State; Protocol = $proto
+                                Binding = $info; Ip = $ip; Port = $port; HostHeader = $hostHeader; SslFlags = $flags
+                                Thumbprint = $thumb; Store = $store; CertFound = [bool]$cert; Subject = $subject; Issuer = $issuer
+                                NotAfter = $notAfter; HasPrivateKey = $hasKey; Domains = ($names -join ',')
+                            })
+                        }
+                    }
+                } catch { $failure = $_.Exception.Message }
+                $out.Add([pscustomobject]@{ RowType = 'Status'; Failure = $failure })
+                $out
+            })
+        } catch { $errors.Add('Invoke-Command: ' + $_.Exception.Message) }
+    }
+    foreach ($x in @($remoteErr)) { if ($x) { $errors.Add([string]$x) } }
+
+    $certKey = @{}; $certServer = @{}
+    foreach ($c in @($CertificateRows)) {
+        $certKey[($c.Server.ToLower() + '|' + $c.Thumbprint)] = $c
+        $certServer[$c.Server.ToLower()] = $true
+    }
+    $now     = Get-Date
+    $rows    = New-Object System.Collections.Generic.List[object]
+    $reached = New-Object System.Collections.Generic.List[string]
+    foreach ($r in $raw) {
+        $computer = ([string]$r.PSComputerName).ToLower()
+        $server = $computer
+        if ($nameBy.ContainsKey($computer)) { $server = $nameBy[$computer] }
+        if ($r.RowType -eq 'Status') {
+            if ($r.Failure) { $errors.Add(('{0}: {1}' -f $server, $r.Failure)) } else { $reached.Add($server) }
+            continue
+        }
+        $days = $null; $expired = $false
+        if ($r.NotAfter) {
+            $days = [int][math]::Floor(([datetime]$r.NotAfter - $now).TotalDays)
+            $expired = ([datetime]$r.NotAfter -lt $now)
+        }
+        $selfSigned = ($r.CertFound -and $r.Subject -eq $r.Issuer)
+        # kind, source and IIS assignment come from Get-ExchangeCertificate when that certificate is listed there
+        $kind = ''; $source = ''; $iisEnabled = $null
+        if ($r.CertFound) {
+            $source = 'unbekannt (nicht in Get-ExchangeCertificate)'
+            if ($selfSigned) { $source = 'selbstsigniert' }
+        }
+        $k = $server.ToLower() + '|' + $r.Thumbprint
+        if ($r.Thumbprint -and $certKey.ContainsKey($k)) {
+            $kind = $certKey[$k].Kind; $source = $certKey[$k].Source; $iisEnabled = [bool]$certKey[$k].HasIis
+        }
+        elseif ($r.CertFound -and -not $certServer.ContainsKey($server.ToLower())) { $source = 'unbekannt (Zertifikate des Servers nicht gelesen)' }
+        $rows.Add([pscustomobject]@{
+            Server = $server; Site = [string]$r.Site; SiteState = [string]$r.SiteState; Protocol = [string]$r.Protocol
+            Binding = [string]$r.Binding; Ip = [string]$r.Ip; Port = [int]$r.Port; HostHeader = ([string]$r.HostHeader).ToLower()
+            Sni = (([int]$r.SslFlags -band 1) -eq 1); Ccs = (([int]$r.SslFlags -band 2) -eq 2)
+            Thumbprint = [string]$r.Thumbprint; Store = [string]$r.Store; CertFound = [bool]$r.CertFound
+            Kind = $kind; Source = $source; IisEnabled = $iisEnabled; Subject = [string]$r.Subject; Issuer = [string]$r.Issuer
+            NotAfter = $r.NotAfter; DaysLeft = $days; Expired = $expired; HasPrivateKey = [bool]$r.HasPrivateKey
+            SelfSigned = $selfSigned; Domains = [string]$r.Domains
+        })
+    }
+    $got = @{}
+    foreach ($n in $reached) { $got[$n.ToLower()] = $true }
+    $missing = New-Object System.Collections.Generic.List[string]
+    foreach ($s in $Servers) { if (-not $got.ContainsKey(([string]$s.Server).ToLower())) { $missing.Add([string]$s.Server) } }
+    if ($missing.Count -gt 0) { $errors.Add('IIS-Bindings nicht gelesen für: ' + ($missing -join ', ')) }
+    return [pscustomobject]@{ Rows = $rows.ToArray(); Reached = $reached.ToArray(); Errors = $errors }
+}
+
 function Get-ExDiagClientProtocol {
     <#
     .SYNOPSIS
@@ -648,6 +784,15 @@ function Get-ExDiagInventory {
     $ce = Get-ExDiagCertificate -Server $names.ToArray()
     $inv.Certificates = $ce.Rows
 
+    $inv.IisBindings = @(); $inv.IisBindingServers = @(); $inv.IisBindingsIncluded = $false
+    $ibErrors = @()
+    if ($IncludeIisMetabase) {
+        Write-ExDiagLog 'IIS-Sites und Bindings'
+        $ib = Get-ExDiagIisBinding -Servers $inv.Servers -CertificateRows $ce.Rows
+        $inv.IisBindings = $ib.Rows; $inv.IisBindingServers = $ib.Reached; $inv.IisBindingsIncluded = $true
+        $ibErrors = $ib.Errors
+    }
+
     Write-ExDiagLog 'IMAP/POP-Einstellungen'
     $cp = Get-ExDiagClientProtocol -Server $names.ToArray()
     $inv.ClientProtocols = @(Resolve-ExDiagProtocolCertificate -ProtocolRows $cp.Rows -CertificateRows $ce.Rows)
@@ -675,6 +820,7 @@ function Get-ExDiagInventory {
     }
     foreach ($e in $ep.Errors)       { $inv.Errors.Add('Endpunkte: ' + $e) }
     foreach ($e in $ce.Errors)       { $inv.Errors.Add('Zertifikate: ' + $e) }
+    foreach ($e in $ibErrors)        { $inv.Errors.Add('IIS-Bindings: ' + $e) }
     foreach ($e in $cp.Errors)       { $inv.Errors.Add('IMAP/POP: ' + $e) }
     foreach ($e in $inv.Auth.Errors) { $inv.Errors.Add('Auth: ' + $e) }
     foreach ($e in $sp.Errors)       { $inv.Errors.Add('SPN/ASA: ' + $e) }
@@ -1041,6 +1187,162 @@ function Get-ExDiagFinding {
     }
     $f.Add((New-ExDiagFinding 'F20' 'Zertifikate' 'IMAP/POP: X509CertificateName zeigt auf ein gültiges Zertifikat mit zugewiesenem Dienst; Quelle des Zertifikats' $st $b 'Get-ImapSettings -Server <Server> | fl X509CertificateName,*ConnectionSettings,LoginType; Get-PopSettings -Server <Server> | fl X509CertificateName,*ConnectionSettings; Get-ExchangeCertificate -Server <Server> | ft Thumbprint,Services,CertificateDomains,RootCAType' 'manuell: Set-ImapSettings/Set-PopSettings -X509CertificateName <Name>; Enable-ExchangeCertificate -Services IMAP,POP; Dienst neu starten' 'Application: MSExchangeIMAP4 / MSExchangePOP3 (Zertifikat nicht gefunden); Protokolllog unter Logging\Imap4, Logging\Pop3'))
 
+    # --- F21-F23 IIS bindings as IIS has them (Get-ExchangeCertificate only shows the service assignment) ---
+    $ibIncluded = ($inv.ContainsKey('IisBindingsIncluded') -and $inv.IisBindingsIncluded)
+    $tsIis  = 'auf dem Server: Import-Module WebAdministration; Get-WebBinding | ft protocol,bindingInformation,sslFlags,certificateHash,certificateStoreName; netsh http show sslcert'
+    $fixIis = 'manuell: Front End: Enable-ExchangeCertificate -Thumbprint <T> -Services IIS; Back End :444: Zertifikat im IIS-Manager neu binden (Standard: "Microsoft Exchange"); danach iisreset'
+    $logIis = 'System: HttpEvent 15021/15300/15301, Schannel 36870/36874; HttpProxy-Logs; HealthChecker'
+    $p21 = 'Front End :443 und Back End :444: https-Binding vorhanden, Zertifikat im Speicher, gültig, mit privatem Schlüssel'
+    $p22 = 'Front-End-Binding: gebundenes Zertifikat deckt die Endpunkt-Hostnamen; Quelle; Abgleich mit der IIS-Zuweisung'
+    $p23 = 'Zusätzliche Sites, Hostheader-/SNI-Bindings; Binding-Aufbau und Front-End-Zertifikat auf allen Servern gleich'
+    if (-not $ibIncluded) {
+        $f.Add((New-ExDiagFinding 'F21' 'IIS-Bindings' $p21 'Ungeprüft' 'nur mit -IncludeIisMetabase' $tsIis $fixIis $logIis))
+        $f.Add((New-ExDiagFinding 'F22' 'IIS-Bindings' $p22 'Ungeprüft' 'nur mit -IncludeIisMetabase' $tsIis $fixIis $logIis))
+        $f.Add((New-ExDiagFinding 'F23' 'IIS-Bindings' $p23 'Ungeprüft' 'nur mit -IncludeIisMetabase' $tsIis 'manuell: Bindings angleichen' $logIis))
+    }
+    else {
+        $ibReached = @{}
+        foreach ($n in @($inv.IisBindingServers)) { $ibReached[([string]$n).ToLower()] = $true }
+        $ibMissing = New-Object System.Collections.Generic.List[string]
+        foreach ($s in $inv.Servers) { if (-not $ibReached.ContainsKey($s.Server.ToLower())) { $ibMissing.Add($s.Server) } }
+        $ibBy = @{}
+        foreach ($r in @($inv.IisBindings)) {
+            $k = $r.Server.ToLower()
+            if (-not $ibBy.ContainsKey($k)) { $ibBy[$k] = New-Object System.Collections.Generic.List[object] }
+            $ibBy[$k].Add($r)
+        }
+        $sites = @((Get-ExDiagConfig).IisSites)
+        $corePort = @{}; $feSites = @{}
+        foreach ($d in $sites) {
+            $corePort[[string]$d.Site] = [int]$d.Port
+            if ([string]$d.Role -eq 'FrontEnd') { $feSites[[string]$d.Site] = $true }
+        }
+
+        $b21 = New-Object System.Collections.Generic.List[string]; $s21 = New-Object System.Collections.Generic.List[string]; $u21 = New-Object System.Collections.Generic.List[string]
+        $b22 = New-Object System.Collections.Generic.List[string]; $s22 = New-Object System.Collections.Generic.List[string]; $u22 = New-Object System.Collections.Generic.List[string]
+        $i22 = New-Object System.Collections.Generic.List[string]
+        $s23 = New-Object System.Collections.Generic.List[string]; $i23 = New-Object System.Collections.Generic.List[string]
+        $feThumbRows = New-Object System.Collections.Generic.List[object]
+        $layoutRows  = New-Object System.Collections.Generic.List[object]
+
+        foreach ($s in $inv.Servers) {
+            $key = $s.Server.ToLower()
+            if (-not $ibReached.ContainsKey($key)) { continue }
+            $rows = @()
+            if ($ibBy.ContainsKey($key)) { $rows = $ibBy[$key].ToArray() }
+
+            # F21: the bindings every Exchange server needs
+            foreach ($d in $sites) {
+                $label = '{0}/{1}:{2}' -f $s.Server, $d.Site, $d.Port
+                $hit = New-Object System.Collections.Generic.List[object]
+                foreach ($r in $rows) { if ($r.Protocol -eq 'https' -and $r.Site -eq [string]$d.Site -and $r.Port -eq [int]$d.Port) { $hit.Add($r) } }
+                if ($hit.Count -eq 0) { $b21.Add($label + ': kein https-Binding'); continue }
+                foreach ($r in $hit) {
+                    $bl = '{0} [{1}]' -f $label, $r.Binding
+                    if ($r.Ccs) { $u21.Add($bl + ': Central Certificate Store, Zertifikat nicht gelesen'); continue }
+                    if (-not $r.Thumbprint) { $b21.Add($bl + ': kein Zertifikat gebunden'); continue }
+                    if (-not $r.CertFound) { $b21.Add(('{0}: Zertifikat {1} nicht im Speicher {2}' -f $bl, $r.Thumbprint, $r.Store)); continue }
+                    if ($r.Expired) { $b21.Add(('{0}: Zertifikat {1} abgelaufen am {2:dd.MM.yyyy}' -f $bl, $r.Thumbprint, $r.NotAfter)); continue }
+                    if (-not $r.HasPrivateKey) { $b21.Add(('{0}: Zertifikat {1} ohne privaten Schlüssel' -f $bl, $r.Thumbprint)); continue }
+                    if ($null -ne $r.DaysLeft -and $r.DaysLeft -lt $CertWarnDays) { $s21.Add(('{0}: Zertifikat {1} noch {2} Tage' -f $bl, $r.Thumbprint, $r.DaysLeft)) }
+                }
+            }
+
+            # F22: front end bindings against the endpoint host names of this server
+            $fe = New-Object System.Collections.Generic.List[object]
+            foreach ($r in $rows) { if ($r.Protocol -eq 'https' -and $feSites.ContainsKey($r.Site)) { $fe.Add($r) } }
+            foreach ($r in $fe) {
+                if (-not $r.HostHeader -and -not $r.Ccs -and $corePort[$r.Site] -eq $r.Port) {
+                    $feThumbRows.Add([pscustomobject]@{ Server = $s.Server; Thumbprint = $r.Thumbprint })
+                }
+                if (-not $r.CertFound) { continue }    # reported by F21
+                $i22.Add(('{0} [{1}]: {2} ({3}, {4}), noch {5} Tage' -f $s.Server, $r.Binding, $r.Thumbprint, $r.Kind, $r.Source, $r.DaysLeft))
+                $domains = @($r.Domains.Split(',') | Where-Object { $_ })
+                if ($r.HostHeader -and -not (Test-ExDiagHostCovered -HostName $r.HostHeader -Domain $domains)) {
+                    $b22.Add(('{0} [{1}]: Hostheader {2} nicht im Zertifikat {3}' -f $s.Server, $r.Binding, $r.HostHeader, $r.Thumbprint))
+                }
+                if ($null -ne $r.IisEnabled -and -not $r.IisEnabled) {
+                    $s22.Add(('{0} [{1}]: gebundenes Zertifikat {2} ist laut Get-ExchangeCertificate nicht für IIS aktiviert' -f $s.Server, $r.Binding, $r.Thumbprint))
+                }
+            }
+            if ($fe.Count -gt 0 -and $hostsByServer.ContainsKey($s.Server)) {
+                foreach ($h in $hostsByServer[$s.Server].Keys) {
+                    # IIS picks the binding with this host header, otherwise the binding without host header
+                    $cand = New-Object System.Collections.Generic.List[object]
+                    foreach ($r in $fe) { if ($r.HostHeader -eq $h) { $cand.Add($r) } }
+                    if ($cand.Count -eq 0) { foreach ($r in $fe) { if (-not $r.HostHeader) { $cand.Add($r) } } }
+                    if ($cand.Count -eq 0) { $b22.Add(('{0}: {1} - kein Binding für diesen Hostnamen' -f $s.Server, $h)); continue }
+                    $covered = $false; $ccs = $false
+                    foreach ($r in $cand) {
+                        if ($r.Ccs) { $ccs = $true; continue }
+                        if (-not $r.CertFound) { continue }
+                        $domains = @($r.Domains.Split(',') | Where-Object { $_ })
+                        if (Test-ExDiagHostCovered -HostName $h -Domain $domains) { $covered = $true }
+                    }
+                    if ($covered) { continue }
+                    if ($ccs) { $u22.Add(('{0}: {1} - Binding nutzt den Central Certificate Store, Abdeckung nicht geprüft' -f $s.Server, $h)); continue }
+                    $b22.Add(('{0}: {1} vom gebundenen Zertifikat nicht abgedeckt' -f $s.Server, $h))
+                }
+            }
+
+            # F23: everything beyond the core bindings, and the layout for the comparison across servers
+            $layout = New-Object System.Collections.Generic.List[string]
+            foreach ($r in $rows) {
+                if ($r.Protocol -ne 'https') { continue }
+                $ipKind = '*'
+                if ($r.Ip -and $r.Ip -ne '*') { $ipKind = 'IP' }
+                $layout.Add(('{0}|{1}:{2}:{3}|SNI={4}|CCS={5}' -f $r.Site, $ipKind, $r.Port, $r.HostHeader, $r.Sni, $r.Ccs))
+                $isCore = ($corePort.ContainsKey($r.Site) -and $corePort[$r.Site] -eq $r.Port)
+                $extras = New-Object System.Collections.Generic.List[string]
+                if (-not $corePort.ContainsKey($r.Site)) { $extras.Add('zusätzliche Site') }
+                elseif (-not $isCore) { $extras.Add('zusätzlicher Port') }
+                if ($r.HostHeader) { $extras.Add('Hostheader') }
+                if ($r.Sni) { $extras.Add('SNI') }
+                if ($r.Ccs) { $extras.Add('Central Certificate Store') }
+                if ($ipKind -eq 'IP') { $extras.Add('feste IP') }
+                if ($extras.Count -eq 0) { continue }
+                $line = '{0}/{1} [{2}]: {3}; Zertifikat {4} ({5})' -f $s.Server, $r.Site, $r.Binding, ($extras -join ', '), $r.Thumbprint, $r.Source
+                $i23.Add($line)
+                if ($isCore -or $r.Ccs) { continue }    # core bindings are rated by F21
+                if (-not $r.Thumbprint) { $s23.Add($line + ' - kein Zertifikat gebunden') }
+                elseif (-not $r.CertFound) { $s23.Add($line + ' - Zertifikat nicht im Speicher') }
+                elseif ($r.Expired) { $s23.Add($line + ' - Zertifikat abgelaufen') }
+            }
+            $layout.Sort()
+            $layoutRows.Add([pscustomobject]@{ Server = $s.Server; Bindings = ($layout -join ' + ') })
+        }
+
+        $g = Get-ExDiagGroup -Rows $layoutRows -Property 'Bindings'
+        if ($g.Count -gt 1) { $s23.Add('Binding-Aufbau unterschiedlich: ' + (Format-ExDiagGroup $g)) }
+        $g = Get-ExDiagGroup -Rows $feThumbRows -Property 'Thumbprint'
+        if ($g.Count -gt 1) { $s23.Add('Front-End-Zertifikat (Binding ohne Hostheader) unterschiedlich: ' + (Format-ExDiagGroup $g)) }
+
+        $st = 'Ausgeschlossen'
+        if ($u21.Count -gt 0) { $st = 'Ungeprüft' }; if ($s21.Count -gt 0) { $st = 'Verdacht' }; if ($b21.Count -gt 0) { $st = 'Bestätigt' }
+        $f.Add((New-ExDiagFinding 'F21' 'IIS-Bindings' $p21 $st ((@($b21) + @($s21) + @($u21)) -join ' ## ') $tsIis $fixIis $logIis))
+
+        $st = 'Ausgeschlossen'
+        if ($u22.Count -gt 0) { $st = 'Ungeprüft' }; if ($s22.Count -gt 0) { $st = 'Verdacht' }; if ($b22.Count -gt 0) { $st = 'Bestätigt' }
+        $f.Add((New-ExDiagFinding 'F22' 'IIS-Bindings' $p22 $st ((@($b22) + @($s22) + @($u22) + @($i22)) -join ' ## ') ($tsIis + '; ' + $tsCert) 'manuell: Zertifikat mit passenden Namen binden (Enable-ExchangeCertificate -Services IIS) bzw. URLs korrigieren' $logIis))
+
+        $st = 'Ausgeschlossen'
+        if ($i23.Count -gt 0) { $st = 'Info' }; if ($s23.Count -gt 0) { $st = 'Verdacht' }
+        $f.Add((New-ExDiagFinding 'F23' 'IIS-Bindings' $p23 $st ((@($s23) + @($i23)) -join ' ## ') $tsIis 'manuell: Bindings auf allen Servern angleichen; zusätzliche Sites dokumentieren' $logIis))
+
+        # Servers whose IIS was not read: named in the finding, and a clean result becomes Ungeprüft.
+        if ($ibMissing.Count -gt 0) {
+            $note = 'IIS-Bindings nicht gelesen für: ' + ($ibMissing -join ', ')
+            foreach ($x in $f) {
+                if ($x.Id -ne 'F21' -and $x.Id -ne 'F22' -and $x.Id -ne 'F23') { continue }
+                $parts = New-Object System.Collections.Generic.List[string]
+                if ($x.Befund) { $parts.Add($x.Befund) }
+                $parts.Add($note)
+                $x.Befund = $parts -join ' ## '
+                if ($x.Status -eq 'Ausgeschlossen' -or $x.Status -eq 'Info') { $x.Status = 'Ungeprüft' }
+            }
+        }
+    }
+
     # Certificate findings with servers whose certificates were not read: say so in the finding itself,
     # and a clean result becomes Ungeprüft.
     if ($certUncovered.Count -gt 0) {
@@ -1128,6 +1430,7 @@ function Export-ExDiagReport {
         @{ T = 'Server';                          N = 'Servers';       R = @($Inventory.Servers) }
         @{ T = 'Endpunkte und Authentifizierung'; N = 'Endpoints';     R = @($Inventory.Endpoints) }
         @{ T = 'Zertifikate';                     N = 'Certificates';  R = @($Inventory.Certificates) }
+        @{ T = 'IIS-Sites und Bindings';          N = 'IisBindings';   R = @($Inventory['IisBindings']) }
         @{ T = 'IMAP/POP und Zertifikat';         N = 'ClientProtocols'; R = @($Inventory['ClientProtocols']) }
         @{ T = 'OAuth-Zertifikat';                N = 'AuthCert';      R = @($Inventory.Auth.AuthCert) }
         @{ T = 'Federation';                      N = 'Federation';    R = @($Inventory.Auth.Federation) }
@@ -1265,6 +1568,7 @@ function Invoke-ExDiagnostics {
         $extra.Add(@{ T = 'Laufzeit: Datenbankkopien';      N = 'RtCopies';      R = $rt.Copies })
         $extra.Add(@{ T = 'Laufzeit: Replikation';          N = 'RtReplication'; R = $rt.Replication })
         $extra.Add(@{ T = 'Laufzeit: MAPI';                 N = 'RtMapi';        R = $rt.Mapi })
+        $extra.Add(@{ T = 'Laufzeit: DAG-Netzwerke';        N = 'RtDagNetworks'; R = $rt.DagNetworks })
     }
 
     $hcFolder = $HealthCheckerXmlPath
@@ -1294,6 +1598,6 @@ function Invoke-ExDiagnostics {
 
 #endregion
 
-Export-ModuleMember -Function Initialize-ExDiagSession, Get-ExDiagServer, Get-ExDiagEndpoint, Get-ExDiagCertificate, Get-ExDiagClientProtocol, Get-ExDiagAuthConfig,
+Export-ModuleMember -Function Initialize-ExDiagSession, Get-ExDiagServer, Get-ExDiagEndpoint, Get-ExDiagCertificate, Get-ExDiagIisBinding, Get-ExDiagClientProtocol, Get-ExDiagAuthConfig,
     Get-ExDiagOabConfig, Get-ExDiagServerSecurity, Get-ExDiagSpn, Get-ExDiagInventory, Get-ExDiagFinding,
     Invoke-ExDiagHealthChecker, Export-ExDiagReport, Set-ExDiagDatabaseOab, Invoke-ExDiagnostics
