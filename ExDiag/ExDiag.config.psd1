@@ -21,6 +21,11 @@
         # Protokolle, an denen F05 OAuth erwartet, wenn Modern Auth aktiv ist
         OAuthProtocols = @('MAPI', 'EWS', 'OAB', 'Autodiscover')
 
+        # F01: Protokolle, deren URL den Servernamen trägt und nicht verglichen wird
+        PerServerHostProtocols = @('PowerShell')
+        # F01: Protokolle, deren URLs Clients nicht verwenden; Unterschiede erscheinen als Info
+        InfoHostProtocols = @('Autodiscover')
+
         # IIS-Sites und Ports, die F21 auf jedem Server erwartet. Role = FrontEnd: gegen diese Bindings prüft F22
         # die Endpunkt-Hostnamen. Alle übrigen Sites und Ports führt F23 als zusätzliche Bindings.
         IisSites = @(

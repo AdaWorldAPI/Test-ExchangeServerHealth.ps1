@@ -75,24 +75,24 @@ Ausgabe: `ExDiag-Report-*.html` (alle Tabellen in einer Datei), je Tabelle eine 
 | Id | Prüfung | Fix |
 |---|---|---|
 | F00 | vorhandene Generationen | – |
-| F01 | Hostnamen je Protokoll auf allen Servern gleich (inkl. SCP) | manuell |
+| F01 | Hostnamen je Protokoll auf allen Servern gleich (inkl. SCP). PowerShell wird nicht verglichen (URL trägt den Servernamen); Unterschiede an den Autodiscover-VDirs sind „Info", weil Clients diese URLs nicht verwenden | manuell |
 | F02 | Authentifizierungsmethoden je Protokoll gleich (inkl. Outlook Anywhere, SSL-Offloading) | manuell |
 | F03 | Extended Protection gleich (nur mit `-IncludeIisMetabase`) | manuell |
 | F04 | Basic/Windows/Forms/OAuth/ADFS-Schalter gleich (nur mit `-IncludeIisMetabase`) | manuell |
 | F05 | OAuth an MAPI/EWS/OAB/Autodiscover, wenn Modern Auth aktiv | manuell |
 | F06 | IIS-/SMTP-Zertifikate laufen nicht innerhalb der Schwelle ab | manuell |
-| F07 | Endpunkt-Hostnamen vom IIS-Zertifikat des Servers abgedeckt | manuell |
+| F07 | Endpunkt-Hostnamen vom IIS-Zertifikat des Servers abgedeckt; nur https-URLs und Outlook-Anywhere-Namen | manuell |
 | F08 | gleiches IIS-Zertifikat auf allen Servern | manuell |
 | F09 | OAuth-Zertifikat gültig und auf allen Servern vorhanden | manuell |
 | F10 | Federation-Zertifikat gültig und auf allen Servern vorhanden | manuell |
 | F11 | `GlobalWebDistributionEnabled` an allen OABs; bei fester Liste die fehlenden Server | `Set-OabDiagWebDistribution` |
 | F12 | genau ein Standard-OAB | manuell |
-| F13 | OAB-Zuweisung auf Datenbankebene einheitlich | `Set-ExDiagDatabaseOab` |
+| F13 | OAB-Zuweisung auf Datenbankebene einheitlich; dasselbe OAB, teils ausdrücklich zugewiesen, ist „Info" | `Set-ExDiagDatabaseOab` |
 | F14 | Arbitration-Mailboxes auf der neuesten Version | manuell |
 | F15 | genau eine OABGen-Mailbox | manuell |
 | F16 | NTLM-/LSA-Einstellungen auf allen Servern gleich | GPO |
 | F17 | SPN und ASA passen zusammen; ohne SPN nur Hinweis „NTLM" | manuell |
-| F18 | MAPI/HTTP und Outlook Anywhere je Server gleich: Hostnamen intern/extern, IIS-Authentifizierung, OA-Client-Authentifizierung intern und extern an MAPI aktiv; höchstens „Verdacht" | manuell |
+| F18 | MAPI/HTTP und Outlook Anywhere je Server gleich: Hostnamen intern/extern, OA-Client-Authentifizierung intern und extern an MAPI aktiv; höchstens „Verdacht". Verschiedene IIS-Methoden (Auslieferungszustand: OA mit Basic) stehen als „Info" im Befund | manuell |
 | F19 | übrige Exchange-Zertifikate gültig: OAuth, Federation, Exchange-Standard, WMSvc, IMAP/POP/UM und Zertifikate ohne Dienst (F06 deckt IIS/SMTP ab) | manuell |
 | F20 | IMAP/POP: `X509CertificateName` zeigt auf ein gültiges Zertifikat mit zugewiesenem Dienst; Quelle des Zertifikats; Abgleich mit den Verbindungsnamen | manuell |
 | F21 | Front End :443 und Back End :444: https-Binding vorhanden, Zertifikat im Speicher, gültig, mit privatem Schlüssel (nur mit `-IncludeIisMetabase`) | manuell |
@@ -103,17 +103,19 @@ Status wie in der OAB-Matrix, zusätzlich **Info**. `Get-ExDiagFinding` arbeitet
 
 ### IMAP/POP und Zertifikatsname (F20)
 
+**Kritischer Fall:** Ist `X509CertificateName` zugleich ein Hostname der https-Endpunkte des Servers (Hauptdomain, etwa der Name von MAPI, EWS und OWA) und trägt dort kein gültiges Zertifikat einer öffentlichen CA Name und Dienst, meldet F20 „Bestätigt" mit dem Text „kritisch: kein gültiges öffentliches Zertifikat auf der Hauptdomain der Endpunkte" und nennt die Protokolle. Lässt die Quelle nicht erkennen, ob die CA öffentlich ist (Vertrauen per GPO oder Registry), bleibt es bei „Verdacht".
+
 IMAP und POP binden kein Zertifikat per Thumbprint. Der Dienst nimmt den Namen aus `X509CertificateName` und verwendet ein Zertifikat des Servers, das diesen Namen trägt und dem der Dienst zugewiesen ist. ExDiag stellt je Server und Protokoll gegenüber:
 
 | Spalte | Inhalt |
 |---|---|
 | `X509CertificateName` | der Name, nach dem der Dienst sucht |
 | `ConnectionHosts` | Namen aus `InternalConnectionSettings` und `ExternalConnectionSettings`, auf die Clients verbinden; jeder muss im Zertifikat stehen |
-| `CertState` | „Zertifikat mit Dienst" (genau eines passt), „Mehrdeutig - Dienstauswahl nicht verifiziert" (mehrere passen), „Name passt, Dienst nicht zugewiesen", „kein Zertifikat für den Namen"; Zusatz „abgelaufen" |
+| `CertState` | „Zertifikat mit Dienst" (genau eines passt), „abgelaufen, neues gleichnamiges aktiviert" (ein abgelaufenes und genau ein gültiges tragen Name und Dienst; Info, das gültige wird weiter geprüft), „mehrere gültige gleichnamige Zertifikate" (Info), „kein gültiges Zertifikat, alle abgelaufen", „Name passt, Dienst nicht zugewiesen", „kein Zertifikat für den Namen" |
 | `CertCandidates` | alle passenden Zertifikate mit Thumbprint, Ablauf und Quelle |
 | `CertSource` | Quelle des Zertifikats, nur bei genau einem passenden Zertifikat |
 
-Passen mehrere Zertifikate mit zugewiesenem Dienst, legt ExDiag sich nicht fest: Der Befund ist „Ungeprüft" und nennt alle Kandidaten. Welches der Dienst verwendet, zeigt nur das Protokolllog oder eine TLS-Prüfung gegen den Port (993/995).
+Passen mehrere Zertifikate mit zugewiesenem Dienst, nennt der Befund alle Kandidaten. Ein abgelaufenes neben genau einem gültigen gilt als Rest einer Erneuerung („abgelaufen, neues gleichnamiges aktiviert", Info mit dem Hinweis, das abgelaufene zu entfernen); das gültige wird wie ein einzelnes weiter geprüft. Welches Zertifikat der Dienst tatsächlich ausliefert, zeigt das Protokolllog oder eine TLS-Prüfung gegen den Port (993/995).
 
 Die Quelle gibt wieder, was `Get-ExchangeCertificate` liefert, ohne mehr hineinzulesen:
 

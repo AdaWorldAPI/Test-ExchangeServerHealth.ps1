@@ -28,6 +28,8 @@ function Get-ExDiagConfig {
         CertWarnDays = 60
         Endpoints = $null
         OAuthProtocols = @('MAPI', 'EWS', 'OAB', 'Autodiscover')
+        PerServerHostProtocols = @('PowerShell')
+        InfoHostProtocols = @('Autodiscover')
         IisSites = @(
             @{ Site = 'Default Web Site';  Port = 443; Role = 'FrontEnd' }
             @{ Site = 'Exchange Back End'; Port = 444; Role = 'BackEnd' }
@@ -528,7 +530,7 @@ function Get-ExDiagClientProtocol {
                 ExternalConnectionSettings = Join-ExDiagValue (Read-ExDiagProp $x 'ExternalConnectionSettings')
                 ConnectionHosts = (@($hosts.Keys) -join ',')
                 LoginType = [string](Read-ExDiagProp $x 'LoginType')
-                CertState = ''; CertThumbprint = ''; CertSource = ''; CertDaysLeft = $null; CertSubject = ''; CertDomains = ''; CertCandidates = ''
+                CertState = ''; CertThumbprint = ''; CertSource = ''; CertDaysLeft = $null; CertSubject = ''; CertDomains = ''; CertCandidates = ''; CertValidCount = 0; CertPublicCount = 0; CertUnclearCount = 0
             })
         }
     }
@@ -542,11 +544,14 @@ function Resolve-ExDiagProtocolCertificate {
     .DESCRIPTION
         CertState:
           'Zertifikat mit Dienst'                         exactly one certificate carries the name and has the service
-          'Mehrdeutig - Dienstauswahl nicht verifiziert'  several such certificates; which one the service uses is not known
+          'abgelaufen, neues gleichnamiges aktiviert'     an expired and exactly one valid certificate carry name and service
+          'mehrere gültige gleichnamige Zertifikate'      several valid certificates carry name and service
+          'kein gültiges Zertifikat, alle abgelaufen'     every certificate with name and service is expired
           'Name passt, Dienst nicht zugewiesen'           the name is found only on certificates without the service
           'kein Zertifikat für den Namen'
         CertCandidates lists every matching certificate. CertThumbprint, CertSource, CertDaysLeft and CertDomains
-        are filled only when exactly one certificate is eligible.
+        are filled when exactly one valid certificate is eligible. CertValidCount counts the valid eligible
+        certificates, CertPublicCount those of a public CA, CertUnclearCount those whose source does not tell.
     #>
     param($ProtocolRows, $CertificateRows)
     $byServer = @{}
@@ -568,23 +573,38 @@ function Resolve-ExDiagProtocolCertificate {
             $nameOnly.Add($c)
         }
         $eligible = $withService
-        if ($withService.Count -eq 1) { $r.CertState = 'Zertifikat mit Dienst' }
-        if ($withService.Count -gt 1) { $r.CertState = 'Mehrdeutig - Dienstauswahl nicht verifiziert' }
         if ($withService.Count -eq 0 -and $nameOnly.Count -gt 0) { $eligible = $nameOnly; $r.CertState = 'Name passt, Dienst nicht zugewiesen' }
         if ($eligible.Count -eq 0) { continue }
 
+        $valid = New-Object System.Collections.Generic.List[object]
         $cands = New-Object System.Collections.Generic.List[string]
         foreach ($c in $eligible) {
             $exp = ''
-            if ($c.Expired) { $exp = ', abgelaufen' }
+            if ($c.Expired) { $exp = ', abgelaufen' } else { $valid.Add($c) }
             $cands.Add(('{0} (bis {1:dd.MM.yyyy}, {2}{3})' -f $c.Thumbprint, $c.NotAfter, $c.Source, $exp))
         }
         $r.CertCandidates = $cands -join ' | '
-        if ($eligible.Count -ne 1) { continue }
-        $hit = $eligible[0]
+        $r.CertValidCount = $valid.Count
+        foreach ($c in $valid) {
+            if ($c.Source -eq 'öffentliche CA') { $r.CertPublicCount++ }
+            if ($c.Source -match '^CA-Vertrauen|^unbekannt') { $r.CertUnclearCount++ }
+        }
+        if ($withService.Count -ge 1) {
+            $expired = $withService.Count - $valid.Count
+            if ($withService.Count -eq 1) { $r.CertState = 'Zertifikat mit Dienst' }
+            if ($withService.Count -eq 1 -and $expired -eq 1) { $r.CertState = 'Zertifikat mit Dienst, abgelaufen' }
+            if ($withService.Count -gt 1 -and $valid.Count -eq 1) { $r.CertState = 'abgelaufen, neues gleichnamiges aktiviert' }
+            if ($withService.Count -gt 1 -and $valid.Count -gt 1) { $r.CertState = 'mehrere gültige gleichnamige Zertifikate' }
+            if ($withService.Count -gt 1 -and $valid.Count -eq 0) { $r.CertState = 'kein gültiges Zertifikat, alle abgelaufen' }
+        }
+        # one valid certificate left: that is the one to check further (source, expiry, connection names)
+        $hit = $null
+        if ($valid.Count -eq 1) { $hit = $valid[0] }
+        if ($eligible.Count -eq 1) { $hit = $eligible[0] }
+        if ($null -eq $hit) { continue }
         $r.CertThumbprint = $hit.Thumbprint; $r.CertSource = $hit.Source; $r.CertDaysLeft = $hit.DaysLeft
         $r.CertSubject = $hit.Subject; $r.CertDomains = $hit.Domains
-        if ($hit.Expired) { $r.CertState = $r.CertState + ', abgelaufen' }
+        if ($hit.Expired -and $r.CertState -notmatch 'abgelaufen') { $r.CertState = $r.CertState + ', abgelaufen' }
     }
     return $ProtocolRows
 }
@@ -856,6 +876,7 @@ function Get-ExDiagFinding {
         $byProto[$r.Protocol].Add($r)
     }
     $hostDiff = New-Object System.Collections.Generic.List[string]
+    $hostNote = New-Object System.Collections.Generic.List[string]
     $authDiff = New-Object System.Collections.Generic.List[string]
     $epDiff   = New-Object System.Collections.Generic.List[string]
     $swDiff   = New-Object System.Collections.Generic.List[string]
@@ -863,7 +884,14 @@ function Get-ExDiagFinding {
     foreach ($proto in $byProto.Keys) {
         $rows = $byProto[$proto]
         $g = Get-ExDiagGroup -Rows $rows -Property 'InternalHost', 'ExternalHost'
-        if ($g.Count -gt 1) { $hostDiff.Add(('{0}: {1}' -f $proto, (Format-ExDiagGroup $g))) }
+        if ($g.Count -gt 1) {
+            # PerServerHostProtocols carry the server name by design (PowerShell VDir) and are not compared.
+            # InfoHostProtocols: clients do not use these URLs (Autodiscover works through SCP and DNS), so a
+            # difference is shown without rating.
+            if (@((Get-ExDiagConfig).PerServerHostProtocols) -contains $proto) { }
+            elseif (@((Get-ExDiagConfig).InfoHostProtocols) -contains $proto) { $hostNote.Add(('{0}: {1}' -f $proto, (Format-ExDiagGroup $g))) }
+            else { $hostDiff.Add(('{0}: {1}' -f $proto, (Format-ExDiagGroup $g))) }
+        }
         if ($proto -eq 'SCP') { continue }
         $g = Get-ExDiagGroup -Rows $rows -Property 'IISAuth', 'InternalAuth', 'ExternalAuth', 'Extra'
         if ($g.Count -gt 1) { $authDiff.Add(('{0}: {1}' -f $proto, (Format-ExDiagGroup $g))) }
@@ -875,8 +903,11 @@ function Get-ExDiagFinding {
         if ($g.Count -gt 1) { $swDiff.Add(('{0}: {1}' -f $proto, (Format-ExDiagGroup $g))) }
     }
     $ts = 'Get-<Protokoll>VirtualDirectory -ADPropertiesOnly | ft Server,InternalUrl,ExternalUrl,*AuthenticationMethods'
-    $st = 'Ausgeschlossen'; if ($hostDiff.Count -gt 0) { $st = 'Bestätigt' }
-    $f.Add((New-ExDiagFinding 'F01' 'Endpunkte' 'Hostnamen je Protokoll auf allen Servern gleich' $st ($hostDiff -join ' ## ') $ts 'manuell: Set-<Protokoll>VirtualDirectory -InternalUrl/-ExternalUrl; Set-ClientAccessService -AutoDiscoverServiceInternalUri' 'IIS-Log, HttpProxy-Logs'))
+    $st = 'Ausgeschlossen'; if ($hostNote.Count -gt 0) { $st = 'Info' }; if ($hostDiff.Count -gt 0) { $st = 'Bestätigt' }
+    $hostText = New-Object System.Collections.Generic.List[string]
+    foreach ($x in $hostDiff) { $hostText.Add($x) }
+    foreach ($x in $hostNote) { $hostText.Add('ohne Wirkung für Clients: ' + $x) }
+    $f.Add((New-ExDiagFinding 'F01' 'Endpunkte' 'Hostnamen je Protokoll auf allen Servern gleich' $st ($hostText -join ' ## ') $ts 'manuell: Set-<Protokoll>VirtualDirectory -InternalUrl/-ExternalUrl; Set-ClientAccessService -AutoDiscoverServiceInternalUri' 'IIS-Log, HttpProxy-Logs'))
     $st = 'Ausgeschlossen'; if ($authDiff.Count -gt 0) { $st = 'Bestätigt' }
     $f.Add((New-ExDiagFinding 'F02' 'Authentifizierung' 'Authentifizierungsmethoden je Protokoll auf allen Servern gleich' $st ($authDiff -join ' ## ') ($ts + '; Client-Seite: Get-OutlookGPOAudit.ps1 (github.com/jahube/GPO_Report_Outlook); Channel Binding hinter Load Balancer: Find-CBTExposure.ps1 (github.com/jahube/RC4-KerberosAudit)') 'manuell: Set-<Protokoll>VirtualDirectory -IISAuthenticationMethods/-InternalAuthenticationMethods; Set-OutlookAnywhere' 'IIS-Log (401-Substatus), Security 4625'))
     $st = 'Ungeprüft'; $b = 'nur mit -IncludeIisMetabase'
@@ -918,7 +949,14 @@ function Get-ExDiagFinding {
         if ($r.Protocol -eq 'SCP') { continue }
         $k = $r.Server
         if (-not $hostsByServer.ContainsKey($k)) { $hostsByServer[$k] = @{} }
-        foreach ($h in $r.InternalHost, $r.ExternalHost) { if ($h) { $hostsByServer[$k][$h] = $true } }
+        # http URLs (PowerShell VDir) need no certificate; a bare host name (Outlook Anywhere) counts
+        foreach ($u in $r.InternalUrl, $r.ExternalUrl) {
+            $text = [string]$u
+            if (-not $text) { continue }
+            if ($text -match '://' -and $text -notmatch '^https://') { continue }
+            $h = Get-ExDiagHost $text
+            if ($h) { $hostsByServer[$k][$h] = $true }
+        }
     }
     $expiry = New-Object System.Collections.Generic.List[string]
     $expired = $false
@@ -929,7 +967,9 @@ function Get-ExDiagFinding {
         foreach ($c in $certByServer[$srv]) {
             if (-not ($c.HasIis -or $c.HasSmtp)) { continue }
             if ($null -ne $c.DaysLeft -and $c.DaysLeft -lt $CertWarnDays) {
-                $expiry.Add(('{0}: {1} ({2}) noch {3} Tage' -f $srv, $c.Thumbprint, $c.Services, $c.DaysLeft))
+                $left = 'noch {0} Tage' -f $c.DaysLeft
+                if ($c.DaysLeft -lt 0) { $left = 'abgelaufen am {0:dd.MM.yyyy}' -f $c.NotAfter }
+                $expiry.Add(('{0}: {1} ({2}) {3}' -f $srv, $c.Thumbprint, $c.Services, $left))
                 if ($c.DaysLeft -lt 0) { $expired = $true }
             }
             if (-not $c.HasIis) { continue }
@@ -985,7 +1025,9 @@ function Get-ExDiagFinding {
                     if (-not $certKey.ContainsKey(($s.Server.ToLower() + '|' + $c.Thumbprint))) { $missing.Add($s.Server) }
                 }
             }
-            $parts.Add(('{0}: {1}, noch {2} Tage, fehlt auf [{3}]' -f $c.Slot, $c.Thumbprint, $c.DaysLeft, ($missing -join ',')))
+            $line = '{0}: {1}, noch {2} Tage' -f $c.Slot, $c.Thumbprint, $c.DaysLeft
+            if ($missing.Count -gt 0) { $line = $line + ', fehlt auf: ' + ($missing -join ',') }
+            $parts.Add($line)
             if ($c.Slot -ne 'OrgCertificate') { continue }
             if ($null -ne $c.DaysLeft -and $c.DaysLeft -lt $CertWarnDays) { $st = 'Verdacht' }
             if ($null -ne $c.DaysLeft -and $c.DaysLeft -lt 0) { $st = 'Bestätigt' }
@@ -1022,8 +1064,13 @@ function Get-ExDiagFinding {
         if (-not $g.ContainsKey($k)) { $g[$k] = New-Object System.Collections.Generic.List[string] }
         $g[$k].Add(('{0}@{1}/{2}' -f $d.Database, $d.Server, $d.Generation))
     }
-    $st = 'Ausgeschlossen'; if ($g.Count -gt 1) { $st = 'Verdacht' }
-    $f.Add((New-ExDiagFinding 'F13' 'OAB' 'OAB-Zuweisung auf Datenbankebene einheitlich' $st (Format-ExDiagGroup $g) 'Get-MailboxDatabase | ft Name,Server,OfflineAddressBook; Get-AddressBookPolicy | ft Name,OfflineAddressBook' 'Set-ExDiagDatabaseOab -Database <DB> -OfflineAddressBook <OAB>'))
+    $oabNames = @{}
+    foreach ($d in $dbRows) { $oabNames[([string]$d.EffectiveOab).TrimStart('\').ToLower()] = $true }
+    $st = 'Ausgeschlossen'; $b13 = Format-ExDiagGroup $g
+    if ($g.Count -gt 1) { $st = 'Verdacht' }
+    # same OAB everywhere, only partly assigned explicitly: no difference for clients
+    if ($g.Count -gt 1 -and $oabNames.Count -eq 1) { $st = 'Info'; $b13 = 'überall dasselbe OAB, teils ausdrücklich an der Datenbank zugewiesen: ' + $b13 }
+    $f.Add((New-ExDiagFinding 'F13' 'OAB' 'OAB-Zuweisung auf Datenbankebene einheitlich' $st $b13 'Get-MailboxDatabase | ft Name,Server,OfflineAddressBook; Get-AddressBookPolicy | ft Name,OfflineAddressBook' 'Set-ExDiagDatabaseOab -Database <DB> -OfflineAddressBook <OAB>'))
 
     # --- arbitration mailboxes ---
     $maxRank = 0
@@ -1072,6 +1119,9 @@ function Get-ExDiagFinding {
         if ($r.Protocol -eq 'OutlookAnywhere') { $oaBy[$r.Server.ToLower()] = $r }
     }
     $div = New-Object System.Collections.Generic.List[string]
+    # IIS methods of MAPI and OA differ in the delivery state (OA carries Basic). Shown, not rated; what is
+    # rated is the method OA hands to the client and the host names.
+    $iisNote = New-Object System.Collections.Generic.List[string]
     $missing = New-Object System.Collections.Generic.List[string]
     foreach ($s in $inv.Servers) {
         $k = $s.Server.ToLower()
@@ -1088,7 +1138,7 @@ function Get-ExDiagFinding {
             $have.Sort()
             $sets[$pair[0]] = ($have -join ',')
         }
-        if ($sets['MAPI'] -ne $sets['OA']) { $parts.Add(('IIS-Auth MAPI={0} OA={1}' -f $sets['MAPI'], $sets['OA'])) }
+        if ($sets['MAPI'] -ne $sets['OA']) { $iisNote.Add(('{0}: IIS-Auth MAPI={1} OA={2}' -f $s.Server, $sets['MAPI'], $sets['OA'])) }
         foreach ($side in @(@('intern', $o.InternalAuth), @('extern', $o.ExternalAuth))) {
             $clientAuth = ([string]$side[1]).ToLower()
             if ($clientAuth -and (',' + $sets['MAPI'] + ',') -notmatch (',' + [regex]::Escape($clientAuth) + ',')) {
@@ -1101,6 +1151,7 @@ function Get-ExDiagFinding {
     $st = 'Ausgeschlossen'
     $all = New-Object System.Collections.Generic.List[string]
     foreach ($x in $div) { $all.Add($x) }
+    if ($iisNote.Count -gt 0) { $st = 'Info'; $all.Add('IIS-Methoden verschieden, ohne Bewertung: ' + ($iisNote -join '; ')) }
     if ($missing.Count -gt 0) { $st = 'Ungeprüft'; $all.Add('nicht verglichen (MAPI- oder OA-Eintrag fehlt): ' + ($missing -join ', ')) }
     if ($div.Count -gt 0) { $st = 'Verdacht' }
     $b = $all -join ' ## '
@@ -1146,20 +1197,47 @@ function Get-ExDiagFinding {
         $info   = New-Object System.Collections.Generic.List[string]
         $fqdnBy = @{}
         foreach ($s in $inv.Servers) { $fqdnBy[$s.Server.ToLower()] = ([string]$s.Fqdn).ToLower() }
+        # client namespace of each server: host name -> protocols whose https URL uses it
+        $nsBy = @{}
+        foreach ($ep in $inv.Endpoints) {
+            if ($ep.Protocol -eq 'SCP') { continue }
+            foreach ($u in $ep.InternalUrl, $ep.ExternalUrl) {
+                $text = [string]$u
+                if (-not $text) { continue }
+                if ($text -match '://' -and $text -notmatch '^https://') { continue }
+                $h = Get-ExDiagHost $text
+                if (-not $h) { continue }
+                $key = $ep.Server.ToLower() + '|' + $h
+                if (-not $nsBy.ContainsKey($key)) { $nsBy[$key] = New-Object System.Collections.Generic.List[string] }
+                if (-not $nsBy[$key].Contains($ep.Protocol)) { $nsBy[$key].Add($ep.Protocol) }
+            }
+        }
         foreach ($r in $proto) {
             $name  = $r.X509CertificateName.ToLower()
             $label = '{0}/{1}: Name={2}, {3}' -f $r.Server, $r.Protocol, $r.X509CertificateName, $r.CertState
             if ($r.CertCandidates) { $label = $label + ', Kandidaten: ' + $r.CertCandidates }
 
-            # no evidence: certificates not read, or several eligible certificates
-            if ($r.CertState -match 'nicht gelesen|Mehrdeutig') { $unsure.Add($label); continue }
-            if ($r.CertState -match 'kein Zertifikat|abgelaufen|leer') { $bad.Add($label); continue }
+            # no evidence: certificates of the server not read
+            if ($r.CertState -match 'nicht gelesen') { $unsure.Add($label); continue }
+
+            # The name is the client namespace of this server (the endpoints use it): it needs a valid
+            # certificate of a public CA. Without one this is the critical case.
+            $nsKey = $r.Server.ToLower() + '|' + $name
+            if ($nsBy.ContainsKey($nsKey) -and $r.CertPublicCount -eq 0 -and $r.CertUnclearCount -eq 0) {
+                $bad.Add(('kritisch: kein gültiges öffentliches Zertifikat auf der Hauptdomain der Endpunkte {0} ({1}) - {2}' -f $r.X509CertificateName, ($nsBy[$nsKey] -join ', '), $label))
+                continue
+            }
+            if ($r.CertState -match 'kein Zertifikat|kein gültiges|, abgelaufen$|leer') { $bad.Add($label); continue }
+            # leftover of a renewal: shown, the valid certificate is checked below
+            if ($r.CertState -match 'neues gleichnamiges aktiviert') { $info.Add($label + ' - abgelaufenes Zertifikat entfernen') }
+            if ($r.CertState -match 'mehrere gültige') { $info.Add($label); continue }
 
             # delivery state: server name with the Exchange default certificate. It only explains the
             # self-signed certificate; every other check still applies.
             $isDefault = ($name -eq $r.Server.ToLower() -or $name -eq $fqdnBy[$r.Server.ToLower()]) -and $r.CertSource -eq 'Exchange-Standard selbstsigniert'
             $reasons = New-Object System.Collections.Generic.List[string]
-            if ($r.CertState -ne 'Zertifikat mit Dienst') { $reasons.Add('Dienst nicht zugewiesen') }
+            if ($r.CertState -match 'Dienst nicht zugewiesen') { $reasons.Add('Dienst nicht zugewiesen') }
+            if ($nsBy.ContainsKey($nsKey) -and $r.CertPublicCount -eq 0) { $reasons.Add('Hauptdomain der Endpunkte, Quelle des Zertifikats nicht eindeutig öffentlich') }
             if ($r.CertSource -match 'selbstsigniert' -and -not $isDefault) { $reasons.Add('selbstsigniert') }
             if ($null -ne $r.CertDaysLeft -and $r.CertDaysLeft -lt $CertWarnDays) { $reasons.Add(('läuft ab in {0} Tagen' -f $r.CertDaysLeft)) }
             # every name clients connect to must be covered by the certificate the service uses
@@ -1178,7 +1256,7 @@ function Get-ExDiagFinding {
         $all = New-Object System.Collections.Generic.List[string]
         foreach ($x in $bad)    { $all.Add($x) }
         foreach ($x in $soft)   { $all.Add($x) }
-        foreach ($x in $unsure) { $all.Add('nicht entscheidbar: ' + $x) }
+        foreach ($x in $unsure) { $all.Add('nicht geprüft: ' + $x) }
         foreach ($x in $info)   { $all.Add('Info: ' + $x) }
         $st = 'Ausgeschlossen'
         if ($info.Count -gt 0)   { $st = 'Info' }
